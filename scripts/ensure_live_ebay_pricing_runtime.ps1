@@ -145,6 +145,15 @@ function Ensure-Worker {
     # Prefer non-reuse launches; persistent reuse has TargetClosedError flakes on this host.
     $env:EBAY_BROWSER_REUSE_CONTEXT = "false"
     $env:EBAY_BROWSER_RECYCLE_AFTER_NAVIGATIONS = "20"
+    # PR179 deploy 27 Nov 2026 (Andy t1044u+): caps restored as set on runtime/reconcile-pr40-20261115 @c4f0de2d.
+    # Stage caps start small; owner-approved plan maximum is 120/hour, 1000/day.
+    $env:MARKET_WORKER_ENFORCE_SAFETY_BUDGET = "true"
+    $env:MARKET_WORKER_MIN_JOB_SPACING_SECONDS = "20"
+    $env:MAX_LIVE_SUBMISSIONS_PER_HOUR = "60"
+    $env:MAX_LIVE_SUBMISSIONS_PER_DAY = "300"
+    # Auto-pause: 3 consecutive or 5/hour transient eBay failures => HARD_STOP until owner review.
+    $env:MAX_CONSECUTIVE_TRANSIENT_MARKETPLACE_FAILURES = "3"
+    $env:MAX_TRANSIENT_MARKETPLACE_FAILURES_PER_HOUR = "5"
     # Owned-daily enable is controlled solely by owned_daily_full_enable.flag.
     # Ensure must never invent or persist true.
     $fullEnable = Read-OwnedDailyFullEnableFlag -StateDir $stateDir
