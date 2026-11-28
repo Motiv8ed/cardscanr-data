@@ -107,5 +107,23 @@ def test_grok_not_page_aborted_and_restores():
         "verdict": "CONTEXT_OK",
     }
     module, restore_calls, _release = _load_grok_with_mocks(identity_summary=summary)
-    assert module.out["aborted"] == "CONTEXT_OK"
+    assert module.out["aborted"] == "not_page"
     assert restore_calls == ["restore"]
+
+
+@pytest.mark.parametrize(
+    "verdict",
+    ["CONTEXT_OK", "ok", "LIVE_PAGE_IDENTITY_PROVEN"],
+)
+def test_driver_aborted_never_success_looking_verdict(verdict: str):
+    import facebook_identity_context as fic
+
+    summary = {
+        "asPage": False,
+        "status": "not_page",
+        "verdict": verdict,
+        "cdp_reachable": True,
+    }
+    aborted = fic.driver_aborted_value(summary)
+    assert aborted == "not_page"
+    assert aborted not in {verdict, "ok", "CONTEXT_OK", "LIVE_PAGE_IDENTITY_PROVEN"}

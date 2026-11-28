@@ -80,15 +80,13 @@ def _now() -> datetime:
 
 
 def driver_aborted_value(summary: dict[str, Any]) -> str:
-    """Map identity summary to grok_monitor `aborted` (skip statuses, else verdict)."""
+    """Map identity summary to grok_monitor `aborted`."""
     status = summary.get("status")
     if isinstance(status, str) and status in DRIVER_SKIP_ABORTED:
         return status
     verdict = summary.get("verdict")
-    if isinstance(verdict, str) and verdict:
+    if isinstance(verdict, str) and verdict in _VERDICT_DRIVER_ABORTED:
         return verdict
-    if isinstance(status, str) and status:
-        return status
     return "not_page"
 
 

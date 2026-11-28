@@ -190,7 +190,7 @@ def test_probe_live_context_reachable_not_page():
     assert summary["status"] == "not_page"
     assert summary["asPage"] is False
     assert summary["cdp_reachable"] is True
-    assert fic.driver_aborted_value(summary) == "CONTEXT_OK"
+    assert fic.driver_aborted_value(summary) == "not_page"
 
 
 def test_probe_live_context_page_success():
