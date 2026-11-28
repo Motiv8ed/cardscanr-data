@@ -23,14 +23,14 @@ MAIN=r"""(() => { const m=document.querySelector('[role="main"]')||document.body
     return {ids:Array.from(ids).slice(0,3), text:(u.innerText||'').replace(/\u034f/g,'').slice(0,3500)};}).filter(u=>u.text.replace(/\s/g,'').length>30).slice(0,8);
   const al=Array.from(document.querySelectorAll('[aria-label]')).map(e=>e.getAttribute('aria-label')).filter(t=>/reaction|comment|share|follower|view|reach/i.test(t||'')).slice(0,40);
   return {url:location.href, title:document.title, ariaLabels:al, units, text:(m.innerText||document.body.innerText||'').replace(/\u034f/g,'').slice(0,12000)}; })()"""
-_SKIP_RESTORE_ABORTED = frozenset({"CDP_DOWN", "NO_FB_TAB", "EVAL_ERROR"})
 skip_restore = False
 try:
     import facebook_ops_reads as ops, cdp_session
+    from facebook_identity_context import driver_aborted_value, driver_skip_restore
     out["identityStart"]=ops._identity_summary()
     if not out["identityStart"].get("asPage"):
-        out["aborted"]=out["identityStart"].get("status") or "not_page"
-        skip_restore = out["aborted"] in _SKIP_RESTORE_ABORTED
+        out["aborted"]=driver_aborted_value(out["identityStart"])
+        skip_restore = driver_skip_restore(out["aborted"])
         raise SystemExit
     for k,u in PAGE+GRP:
         if time.time()>DEADLINE: out["truncatedAt"]=k; break

@@ -61,23 +61,27 @@ def _cdp_json(path: str) -> Any:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _resolve_facebook_page_tab() -> dict[str, Any]:
+    import cdp_session
+
+    return cdp_session.load_facebook_page_tab(list_json=_cdp_json("/json/list"))
+
+
 async def _evaluate_on_facebook_page() -> dict[str, Any]:
+    import cdp_session
     import websockets
 
-    tabs = _cdp_json("/json/list")
-    page = next(
-        (
-            t
-            for t in tabs
-            if t.get("type") == "page" and "facebook.com" in (t.get("url") or "")
-        ),
-        None,
-    )
-    if not page:
-        return {"ok": False, "error": "no_facebook_page_target"}
+    try:
+        page = _resolve_facebook_page_tab()
+    except cdp_session.CdpFacebookTargetError as exc:
+        return {"ok": False, "error": exc.error, "status": exc.status, "detail": exc.detail}
     ws_url = page.get("webSocketDebuggerUrl")
     if not ws_url:
-        return {"ok": False, "error": "no_websocket"}
+        return {
+            "ok": False,
+            "error": cdp_session.FB_TAB_ERROR_NO_WS,
+            "status": "EVAL_ERROR",
+        }
     async with websockets.connect(ws_url, max_size=20_000_000) as ws:
         msg_id = 0
 
@@ -149,10 +153,15 @@ def probe_identity(*, cdp_http: str = CDP_HTTP) -> dict[str, Any]:
 
     if not dom.get("ok"):
         err = str(dom.get("error") or "")
+        dom_status = dom.get("status")
         out["asPage"] = False
         out["login_wall"] = False
         out["error"] = err or "evaluate_failed"
-        if err == "no_facebook_page_target":
+        if dom_status == "CDP_DOWN" or err == "cdp_unreachable":
+            out["verdict"] = "FAILED_CLOSED_CDP"
+            out["status"] = "CDP_DOWN"
+            out["cdp_reachable"] = False
+        elif err == "no_facebook_page_target" or dom_status == "NO_FB_TAB":
             out["verdict"] = "FAILED_CLOSED_NO_FB_TAB"
             out["status"] = "NO_FB_TAB"
         else:
@@ -301,19 +310,13 @@ def restore_page_identity(*, cdp_http: str = CDP_HTTP, timeout_s: float = 45.0) 
     )
 
     async def _navigate(url: str) -> dict[str, Any]:
+        import cdp_session
         import websockets
 
-        tabs = _cdp_json("/json/list")
-        page = next(
-            (
-                t
-                for t in tabs
-                if t.get("type") == "page" and "facebook.com" in (t.get("url") or "")
-            ),
-            None,
-        )
-        if not page or not page.get("webSocketDebuggerUrl"):
-            return {"ok": False, "error": "no_facebook_page_target"}
+        try:
+            page = _resolve_facebook_page_tab()
+        except cdp_session.CdpFacebookTargetError as exc:
+            return {"ok": False, "error": exc.error, "status": exc.status}
         async with websockets.connect(page["webSocketDebuggerUrl"], max_size=20_000_000) as ws:
             mid = 0
 

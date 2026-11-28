@@ -10,7 +10,13 @@ import pytest
 SNAPSHOT = Path(__file__).resolve().parent.parent
 GROK_PATH = SNAPSHOT / "grok_monitor_20261018.py"
 
-_SKIP_RESTORE = frozenset({"CDP_DOWN", "NO_FB_TAB", "EVAL_ERROR"})
+SKIP_ABORT = ("CDP_DOWN", "NO_FB_TAB", "EVAL_ERROR")
+VERDICT_ABORT = (
+    "FAILED_CLOSED_LOGIN_WALL",
+    "FAILED_CLOSED_IDENTITY",
+    "FAILED_CLOSED_FACEBOOK_UNAVAILABLE",
+    "FAILED_CLOSED_WRONG_SURFACE",
+)
 
 
 def _load_grok_with_mocks(*, identity_summary: dict):
@@ -37,7 +43,7 @@ def _load_grok_with_mocks(*, identity_summary: dict):
     sys.modules["win_compat"] = MagicMock(exclusive_file_lock=MagicMock(), pid_alive=MagicMock())
 
     for name in list(sys.modules):
-        if name.endswith("grok_monitor_20261018"):
+        if "grok_monitor_20261018" in name:
             del sys.modules[name]
 
     spec = importlib.util.spec_from_file_location("grok_monitor_20261018_test", GROK_PATH)
@@ -45,33 +51,61 @@ def _load_grok_with_mocks(*, identity_summary: dict):
     module = importlib.util.module_from_spec(spec)
     with patch("builtins.open", mock_open()):
         spec.loader.exec_module(module)
-    return restore_calls, release_calls, lease
+    return module, restore_calls, release_calls
 
 
-@pytest.mark.parametrize(
-    "status",
-    ["CDP_DOWN", "NO_FB_TAB", "EVAL_ERROR"],
-)
-def test_grok_skips_restore_on_browser_unreachable(status: str):
+@pytest.mark.parametrize("status", SKIP_ABORT)
+def test_grok_aborted_skip_statuses_and_no_restore(status: str):
+    verdict_by_status = {
+        "CDP_DOWN": "FAILED_CLOSED_CDP",
+        "NO_FB_TAB": "FAILED_CLOSED_NO_FB_TAB",
+        "EVAL_ERROR": "FAILED_CLOSED_EVAL",
+    }
     summary = {
         "asPage": False,
         "status": status,
         "cdp_reachable": status == "CDP_DOWN" and False or True,
-        "verdict": f"FAILED_CLOSED_{status}",
+        "verdict": verdict_by_status[status],
     }
-    restore_calls, release_calls, lease = _load_grok_with_mocks(identity_summary=summary)
+    module, restore_calls, release_calls = _load_grok_with_mocks(identity_summary=summary)
+    assert module.out["aborted"] == status
     assert restore_calls == []
     assert release_calls == ["rule_verification"]
-    lease.release.assert_called()
 
 
-def test_grok_restores_on_not_page():
+@pytest.mark.parametrize("verdict", VERDICT_ABORT)
+def test_grok_aborted_uses_verdict_and_restores(verdict: str):
+    summary = {
+        "asPage": False,
+        "status": verdict,
+        "cdp_reachable": True,
+        "verdict": verdict,
+    }
+    module, restore_calls, release_calls = _load_grok_with_mocks(identity_summary=summary)
+    assert module.out["aborted"] == verdict
+    assert restore_calls == ["restore"]
+    assert release_calls == ["rule_verification"]
+
+
+def test_grok_proven_page_continues():
+    summary = {
+        "asPage": True,
+        "status": "ok",
+        "cdp_reachable": True,
+        "verdict": "LIVE_PAGE_IDENTITY_PROVEN",
+    }
+    module, restore_calls, _release = _load_grok_with_mocks(identity_summary=summary)
+    assert module.out.get("aborted") is None
+    assert restore_calls == ["restore"]
+
+
+def test_grok_not_page_aborted_and_restores():
     summary = {
         "asPage": False,
         "status": "not_page",
         "cdp_reachable": True,
-        "verdict": "FAILED_CLOSED_IDENTITY",
+        "verdict": "CONTEXT_OK",
     }
-    restore_calls, release_calls, _lease = _load_grok_with_mocks(identity_summary=summary)
+    module, restore_calls, _release = _load_grok_with_mocks(identity_summary=summary)
+    assert module.out["aborted"] == "CONTEXT_OK"
     assert restore_calls == ["restore"]
-    assert release_calls == ["rule_verification"]

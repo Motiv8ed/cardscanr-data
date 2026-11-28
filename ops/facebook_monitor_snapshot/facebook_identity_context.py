@@ -63,9 +63,37 @@ _PROBE_SHORT_CIRCUIT_VERDICTS = frozenset(
     }
 )
 
+DRIVER_SKIP_ABORTED = frozenset({"CDP_DOWN", "NO_FB_TAB", "EVAL_ERROR"})
+
+_VERDICT_DRIVER_ABORTED = frozenset(
+    {
+        "FAILED_CLOSED_LOGIN_WALL",
+        "FAILED_CLOSED_IDENTITY",
+        "FAILED_CLOSED_FACEBOOK_UNAVAILABLE",
+        "FAILED_CLOSED_WRONG_SURFACE",
+    }
+)
+
 
 def _now() -> datetime:
     return datetime.now(AEST)
+
+
+def driver_aborted_value(summary: dict[str, Any]) -> str:
+    """Map identity summary to grok_monitor `aborted` (skip statuses, else verdict)."""
+    status = summary.get("status")
+    if isinstance(status, str) and status in DRIVER_SKIP_ABORTED:
+        return status
+    verdict = summary.get("verdict")
+    if isinstance(verdict, str) and verdict:
+        return verdict
+    if isinstance(status, str) and status:
+        return status
+    return "not_page"
+
+
+def driver_skip_restore(aborted: str) -> bool:
+    return aborted in DRIVER_SKIP_ABORTED
 
 
 def _page_probe_summary(page_probe: dict[str, Any]) -> dict[str, Any]:
@@ -216,6 +244,8 @@ def probe_live_context(
     status: Optional[str] = None
     if as_page and ok:
         status = "ok"
+    elif verdict in _VERDICT_DRIVER_ABORTED:
+        status = verdict
     elif not as_page and page_probe.get("cdp_reachable") is not False:
         status = "not_page"
 
@@ -271,6 +301,8 @@ def summarize_identity(ctx: dict[str, Any]) -> dict[str, Any]:
             status = "CDP_DOWN"
         elif ctx.get("verdict") == "FAILED_CLOSED_NO_FB_TAB":
             status = "NO_FB_TAB"
+        elif ctx.get("verdict") in _VERDICT_DRIVER_ABORTED:
+            status = ctx.get("verdict")
         elif not ctx.get("asPage"):
             status = "not_page"
 

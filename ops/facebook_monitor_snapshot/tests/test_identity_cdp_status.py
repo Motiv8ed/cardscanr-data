@@ -106,6 +106,59 @@ def test_probe_live_context_no_fb_tab():
     assert fic.summarize_identity(ctx)["status"] == "NO_FB_TAB"
 
 
+@pytest.mark.parametrize(
+    "verdict,ctx_overrides",
+    [
+        ("FAILED_CLOSED_LOGIN_WALL", {"loginWall": True, "url": "https://www.facebook.com/login"}),
+        ("FAILED_CLOSED_FACEBOOK_UNAVAILABLE", {"serviceUnavailable": True}),
+        ("FAILED_CLOSED_IDENTITY", {"composerName": "Random User"}),
+        (
+            "FAILED_CLOSED_WRONG_SURFACE",
+            {"onHomeFeed": True, "onPageProfile": False, "composerName": "Someone Else"},
+        ),
+    ],
+)
+def test_probe_live_context_verdict_as_status(verdict: str, ctx_overrides: dict):
+    import facebook_identity_context as fic
+
+    base = {
+        "url": "https://www.facebook.com/",
+        "pageIdsFromBoost": [],
+        "loginWall": False,
+        "serviceUnavailable": False,
+        "emptyShell": False,
+        "professionalDashboard": False,
+        "hasCardScanRNav": False,
+        "onPageProfile": False,
+        "onHomeFeed": False,
+        "onGroup": False,
+        "textHead": "hello",
+        "title": "Facebook",
+        "composerName": None,
+    }
+    base.update(ctx_overrides)
+    probe = {
+        "verdict": "LIVE_PAGE_IDENTITY_PROVEN",
+        "asPage": False,
+        "cdp_reachable": True,
+        "observed_at": "t",
+    }
+    kwargs = {}
+    if verdict == "FAILED_CLOSED_IDENTITY":
+        kwargs["require_page_actor"] = True
+    if verdict == "FAILED_CLOSED_WRONG_SURFACE":
+        kwargs["require_page_surface"] = True
+
+    with patch("facebook_page_identity.probe_identity", return_value=probe):
+        with patch("cdp_session.evaluate_sync", return_value=base):
+            ctx = fic.probe_live_context(**kwargs)
+    summary = fic.summarize_identity(ctx)
+    assert summary["verdict"] == verdict
+    assert summary["status"] == verdict
+    assert fic.driver_aborted_value(summary) == verdict
+    assert not fic.driver_skip_restore(fic.driver_aborted_value(summary))
+
+
 def test_probe_live_context_reachable_not_page():
     import facebook_identity_context as fic
 
@@ -137,6 +190,7 @@ def test_probe_live_context_reachable_not_page():
     assert summary["status"] == "not_page"
     assert summary["asPage"] is False
     assert summary["cdp_reachable"] is True
+    assert fic.driver_aborted_value(summary) == "CONTEXT_OK"
 
 
 def test_probe_live_context_page_success():
