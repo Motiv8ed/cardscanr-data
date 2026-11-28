@@ -12,6 +12,20 @@ CDP_HTTP = "http://127.0.0.1:9228"
 EXTRACT_JS = Path(
     r"D:\CardScanR-Ops\community_growth_os\discovery_recall\extract_posts_dom.js"
 )
+FB_TAB_ERROR_NO_TARGET = "no_facebook_page_target"
+FB_TAB_ERROR_CDP = "cdp_unreachable"
+FB_TAB_ERROR_NO_WS = "no_websocket"
+
+
+class CdpFacebookTargetError(RuntimeError):
+    """Unified Facebook CDP tab resolution failure (port, tab, or websocket)."""
+
+    def __init__(self, error: str, status: str, detail: str = "") -> None:
+        self.error = error
+        self.status = status
+        self.detail = detail
+        message = error if not detail else f"{error}:{detail}"
+        super().__init__(message)
 
 
 def _cdp_json(path: str) -> Any:
@@ -19,12 +33,43 @@ def _cdp_json(path: str) -> Any:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def pick_facebook_page_tab(tabs: list[Any]) -> dict[str, Any] | None:
+    for tab in tabs:
+        if tab.get("type") == "page" and "facebook.com" in (tab.get("url") or ""):
+            return tab
+    return None
+
+
+def load_facebook_page_tab(*, list_json: Any | None = None) -> dict[str, Any]:
+    """Resolve the facebook.com page target; raise CdpFacebookTargetError on failure."""
+    if list_json is None:
+        try:
+            list_json = _cdp_json("/json/list")
+        except Exception as exc:
+            raise CdpFacebookTargetError(
+                FB_TAB_ERROR_CDP,
+                "CDP_DOWN",
+                f"{type(exc).__name__}:{exc}",
+            ) from exc
+    if not isinstance(list_json, list):
+        raise CdpFacebookTargetError(
+            FB_TAB_ERROR_CDP,
+            "CDP_DOWN",
+            "tab_list_not_array",
+        )
+    page = pick_facebook_page_tab(list_json)
+    if not page:
+        raise CdpFacebookTargetError(FB_TAB_ERROR_NO_TARGET, "NO_FB_TAB")
+    if not page.get("webSocketDebuggerUrl"):
+        raise CdpFacebookTargetError(FB_TAB_ERROR_NO_WS, "EVAL_ERROR")
+    return page
+
+
 def facebook_page_target() -> dict[str, Any]:
-    tabs = _cdp_json("/json/list")
-    for t in tabs:
-        if t.get("type") == "page" and "facebook.com" in (t.get("url") or ""):
-            return t
-    raise RuntimeError("no facebook.com page target on CDP 9228")
+    try:
+        return load_facebook_page_tab()
+    except CdpFacebookTargetError as exc:
+        raise RuntimeError(exc.error) from exc
 
 
 async def _ws_call(ws, state: dict, method: str, params: Optional[dict] = None) -> dict:

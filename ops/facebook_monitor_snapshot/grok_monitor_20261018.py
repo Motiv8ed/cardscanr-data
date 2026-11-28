@@ -23,10 +23,15 @@ MAIN=r"""(() => { const m=document.querySelector('[role="main"]')||document.body
     return {ids:Array.from(ids).slice(0,3), text:(u.innerText||'').replace(/\u034f/g,'').slice(0,3500)};}).filter(u=>u.text.replace(/\s/g,'').length>30).slice(0,8);
   const al=Array.from(document.querySelectorAll('[aria-label]')).map(e=>e.getAttribute('aria-label')).filter(t=>/reaction|comment|share|follower|view|reach/i.test(t||'')).slice(0,40);
   return {url:location.href, title:document.title, ariaLabels:al, units, text:(m.innerText||document.body.innerText||'').replace(/\u034f/g,'').slice(0,12000)}; })()"""
+skip_restore = False
 try:
     import facebook_ops_reads as ops, cdp_session
+    from facebook_identity_context import driver_aborted_value, driver_skip_restore
     out["identityStart"]=ops._identity_summary()
-    if not out["identityStart"].get("asPage"): out["aborted"]="not_page"; raise SystemExit
+    if not out["identityStart"].get("asPage"):
+        out["aborted"]=driver_aborted_value(out["identityStart"])
+        skip_restore = driver_skip_restore(out["aborted"])
+        raise SystemExit
     for k,u in PAGE+GRP:
         if time.time()>DEADLINE: out["truncatedAt"]=k; break
         try:
@@ -35,8 +40,9 @@ try:
         except Exception as e: out["reads"].append({"k":k,"u":u,"err":repr(e)[:200]})
 except SystemExit: pass
 finally:
-    try: out["homeRestore"]=ops.restore_page_home().get("ok"); out["identityEnd"]=ops._identity_summary()
-    except Exception as e: out["homeErr"]=repr(e)[:200]
+    if not skip_restore:
+        try: out["homeRestore"]=ops.restore_page_home().get("ok"); out["identityEnd"]=ops._identity_summary()
+        except Exception as e: out["homeErr"]=repr(e)[:200]
     out["release"]=L.release(OWNER).get("released"); out["finished"]=datetime.now(AEST).isoformat()
     open(r"D:\workspace\_grok_ops_20261018\grok_monitor_20261018_0700.json","w",encoding="utf-8").write(json.dumps(out,ensure_ascii=False,indent=1,default=str))
     print("WROTE",RUN,out["finished"],out["release"],len(out["reads"]),out.get("aborted"),out.get("truncatedAt"))
