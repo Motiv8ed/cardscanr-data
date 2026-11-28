@@ -131,8 +131,9 @@ def probe_identity(*, cdp_http: str = CDP_HTTP) -> dict[str, Any]:
     except Exception as exc:
         out["cdp_reachable"] = False
         out["asPage"] = False
-        out["login_wall"] = True
+        out["login_wall"] = False
         out["verdict"] = "FAILED_CLOSED_CDP"
+        out["status"] = "CDP_DOWN"
         out["error"] = f"{type(exc).__name__}:{exc}"
         return out
 
@@ -142,7 +143,21 @@ def probe_identity(*, cdp_http: str = CDP_HTTP) -> dict[str, Any]:
         out["asPage"] = False
         out["login_wall"] = False
         out["verdict"] = "FAILED_CLOSED_EVAL"
+        out["status"] = "EVAL_ERROR"
         out["error"] = f"{type(exc).__name__}:{exc}"
+        return out
+
+    if not dom.get("ok"):
+        err = str(dom.get("error") or "")
+        out["asPage"] = False
+        out["login_wall"] = False
+        out["error"] = err or "evaluate_failed"
+        if err == "no_facebook_page_target":
+            out["verdict"] = "FAILED_CLOSED_NO_FB_TAB"
+            out["status"] = "NO_FB_TAB"
+        else:
+            out["verdict"] = "FAILED_CLOSED_EVAL"
+            out["status"] = "EVAL_ERROR"
         return out
 
     out["dom"] = {
