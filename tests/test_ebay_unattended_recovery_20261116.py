@@ -282,9 +282,7 @@ class WaitResultsAndTitleTests(unittest.TestCase):
             poll["n"] += 1
             if poll["n"] < 3:
                 return jolteon_url
-            if poll["n"] == 3:
-                return mixed_url
-            return golbat_url
+            return mixed_url
 
         with mock.patch.object(x11, "title", side_effect=fake_title):
             with mock.patch.object(x11, "cdp_active_url", side_effect=fake_url):

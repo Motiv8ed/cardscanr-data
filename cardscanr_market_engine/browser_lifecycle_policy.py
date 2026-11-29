@@ -279,6 +279,31 @@ def ebay_au_sch_nkw(url: str) -> str | None:
     return normalize_ebay_search_query(values[0])
 
 
+def ordinary_search_matches_job_query(query: str | None, url: str, market: str) -> bool:
+    """Confirm the *pre-sold* results page only; never authorize price evidence."""
+    hosts = {"AU": "ebay.com.au", "US": "ebay.com", "GB": "ebay.co.uk", "CA": "ebay.ca"}
+    expected_host = hosts.get(market)
+    if not expected_host:
+        return False
+    try:
+        parsed = urlparse(str(url or "").strip())
+        host = (parsed.hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        if (parsed.scheme != "https" or host != expected_host or parsed.username
+                or parsed.password or parsed.port not in (None, 443)
+                or parsed.path != "/sch/i.html"):
+            return False
+        values = parse_qs(parsed.query, keep_blank_values=True)
+        nkw = values.get("_nkw", [])
+        if len(nkw) != 1 or any(k.lower() == "_nkw" and k != "_nkw" for k in values):
+            return False
+        expected = normalize_ebay_search_query(query)
+        return bool(expected and normalize_ebay_search_query(nkw[0]) == expected)
+    except (ValueError, TypeError):
+        return False
+
+
 def url_matches_job_query(query: str | None, url: str) -> bool:
     """True when ebay.com.au sold /sch/ _nkw equals the normalized current query."""
     nkw = ebay_au_sch_nkw(url)

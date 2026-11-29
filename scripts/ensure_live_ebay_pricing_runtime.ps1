@@ -145,6 +145,14 @@ function Ensure-Worker {
     # Prefer non-reuse launches; persistent reuse has TargetClosedError flakes on this host.
     $env:EBAY_BROWSER_REUSE_CONTEXT = "false"
     $env:EBAY_BROWSER_RECYCLE_AFTER_NAVIGATIONS = "20"
+    # Preserve the owner-approved capped trial in canonical source.
+    $env:MARKET_WORKER_ENFORCE_SAFETY_BUDGET = "true"
+    $env:MARKET_WORKER_MIN_JOB_SPACING_SECONDS = "20"
+    $env:MAX_LIVE_SUBMISSIONS_PER_HOUR = "60"
+    $env:MAX_LIVE_SUBMISSIONS_PER_DAY = "300"
+    $env:MAX_CONSECUTIVE_TRANSIENT_MARKETPLACE_FAILURES = "3"
+    $env:MAX_TRANSIENT_MARKETPLACE_FAILURES_PER_HOUR = "5"
+
     # Owned-daily enable is controlled solely by owned_daily_full_enable.flag.
     # Ensure must never invent or persist true.
     $fullEnable = Read-OwnedDailyFullEnableFlag -StateDir $stateDir
@@ -152,6 +160,32 @@ function Ensure-Worker {
     if (-not $env:OWNED_DAILY_MAX_ENQUEUE) { $env:OWNED_DAILY_MAX_ENQUEUE = "25" }
     Write-LiveEbayRuntimeConfig -StateDir $stateDir -ProfilePath $profilePath -Headless $false -OwnedDailyFullEnable $fullEnable -OwnedDailyMaxEnqueue ([int]$env:OWNED_DAILY_MAX_ENQUEUE) | Out-Null
     Write-LiveEbayWorkerConfigSummary -ProfilePath $profilePath -Headless $false -PollSeconds 5 -MaxJobs 1
+
+    # No new worker claims jobs until its selected local browser is ready.
+    # Do not repair/restart Chrome or touch an already-running worker here.
+    $preflight = Join-Path $repoRoot "tools\ebay_runtime_preflight.py"
+    $ready = $false
+    if (Test-Path -LiteralPath $preflight -PathType Leaf) {
+        try {
+            $raw = & $pythonPath $preflight 2>$null | Out-String
+            $probeExit = $LASTEXITCODE
+            if ($probeExit -eq 0) {
+                $receipt = $raw | ConvertFrom-Json
+                $ready = ($receipt.ready -is [bool] -and $receipt.ready)
+            }
+        } catch {
+            $ready = $false
+        }
+    }
+    if (-not $ready) {
+        Write-StateFile -Path $workerStatePath -Payload @{
+            component = "worker"
+            checkedAtUtc = (Get-Date).ToUniversalTime().ToString("o")
+            status = "local_browser_preflight_blocked"
+        }
+        Write-Host "[runtime] Local browser not verified; no worker launched. Existing jobs remain queued."
+        return
+    }
 
     $stdout = Join-Path $stateDir "live_ebay_worker.out.log"
     $stderr = Join-Path $stateDir "live_ebay_worker.err.log"

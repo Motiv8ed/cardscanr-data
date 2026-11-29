@@ -5,7 +5,6 @@ All tests are offline: no Supabase, browser, scheduler writes or eBay requests.
 from __future__ import annotations
 
 import os
-import stat
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -71,12 +70,13 @@ class OwnedDailyReleaseHoldTests(TestCase):
         with TemporaryDirectory() as temp:
             flag = Path(temp) / "owned_daily_full_enable.flag"
             flag.write_text("true\n", encoding="utf-8")
-            flag.chmod(0)
-            try:
-                with patch.dict(os.environ, {"OWNED_DAILY_FULL_ENABLE": "true"}):
-                    self.assertFalse(owned_daily_enablement.owned_daily_full_enable(flag_path=flag))
-            finally:
-                flag.chmod(stat.S_IRUSR | stat.S_IWUSR)
+            # chmod(0) is not a read denial on Windows and may be ineffective
+            # for privileged POSIX runners. Exercise the actual I/O failure.
+            with (
+                patch.dict(os.environ, {"OWNED_DAILY_FULL_ENABLE": "true"}),
+                patch.object(Path, "read_text", side_effect=PermissionError("fixture access denied")),
+            ):
+                self.assertFalse(owned_daily_enablement.owned_daily_full_enable(flag_path=flag))
 
     def test_worker_entry_binds_daily_cap_without_prior_apply_continuous_au_env(self) -> None:
         with TemporaryDirectory() as temp:

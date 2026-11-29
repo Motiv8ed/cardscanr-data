@@ -34,7 +34,7 @@ from cardscanr_market_engine.browser_lifecycle_policy import (  # noqa: E402
     RUNTIME_COLD_START,
     evaluate_runtime_targets,
     extra_inter_card_ebay_target_ids,
-    url_matches_job_query,
+    ordinary_search_matches_job_query,
 )
 from cardscanr_market_engine.providers.linux_x11_gui_diagnostics import (  # noqa: E402
     GuiAttemptTimings,
@@ -59,7 +59,6 @@ from cardscanr_market_engine.providers.linux_x11_gui_fsm import (  # noqa: E402
     is_ebay_challenge_page,
     is_ebay_live_search_url,
     is_ebay_sorry_page,
-    is_ordinary_sch_results_url,
     may_submit_search,
     on_query_visibility,
     on_search_post_submit_page,
@@ -168,7 +167,7 @@ def run_self_check(*, runtime_mode: str | None = None) -> dict:
         errors.append(f"x11:{exc}")
 
     try:
-        # Discovery only — do not activate or type.
+        # Discovery only â€” do not activate or type.
         out = subprocess.check_output(
             "xwininfo -root -tree | awk '/Google Chrome/{print $1; exit}'",
             shell=True,
@@ -376,7 +375,7 @@ def omnibox_url() -> str:
 
 
 def cdp_active_url(*, port: int | None = None) -> str:
-    """Read-only CDP URL peek — does not steal search-field focus."""
+    """Read-only CDP URL peek â€” does not steal search-field focus."""
     p = int(port or os.environ.get("EBAY_BROWSER_CDP_PORT", "9444"))
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{p}/json/list", timeout=2) as resp:
@@ -445,7 +444,7 @@ def activate(g: dict | None = None) -> dict:
 
 
 def click_xy(x: int, y: int) -> None:
-    # Avoid mousemove --sync: under load it can stall multi-second (Ambipom T3→T4).
+    # Avoid mousemove --sync: under load it can stall multi-second (Ambipom T3â†’T4).
     # click --clearmodifiers already clears stuck modifiers for the click itself.
     sh(f"xdotool mousemove {x} {y}")
     sh("xdotool click --clearmodifiers 1")
@@ -519,7 +518,7 @@ def ensure_all_categories(layout: dict, tag: str, *, force: bool = False) -> str
     """
     url = cdp_active_url()
     u = (url or "").lower()
-    # Positive: domain root (no /sch) or explicit _sacat=0 — already All Categories.
+    # Positive: domain root (no /sch) or explicit _sacat=0 â€” already All Categories.
     if not force and u and "ebay." in u and "ebaylive" not in u:
         if ("_sacat=0" in u) or (
             "/sch/" not in u
@@ -573,7 +572,7 @@ def go_ebay_home(g: dict) -> None:
         # Leave sold/results/blank via homepage omnibox (domain root only)
         navigate_omnibox_home()
     else:
-        # Already on marketplace root — skip logo click + long wait.
+        # Already on marketplace root â€” skip logo click + long wait.
         if u and "ebay." in u.lower() and "/sch/" not in u.lower() and "ebaylive" not in u.lower():
             time.sleep(0.2)
         else:
@@ -719,16 +718,31 @@ def wait_results(query: str, timeout: int = 40) -> dict:
                     "routeClass": EBAY_LIVE_RESULTS,
                     "surface": surface,
                 }
-            ok = is_ordinary_sch_results_url(last_u) and url_matches_job_query(query, last_u)
+            # This is the ordinary search stage, before the existing sold
+            # filter and sold-evidence verification. Never require Sold here.
+            market = (os.environ.get("CARDSCANR_MARKET") or "AU").strip().upper()
+            if is_ebay_challenge_page(title=last_t, url=last_u):
+                return {"ok": False, "title": last_t, "url": last_u,
+                        "waitSec": elapsed, "sorry": False, "challenge": True,
+                        "classification": "EBAY_CHALLENGE_REQUIRED", "routeClass": "EBAY_CHALLENGE"}
+            if is_ebay_error_page(title=last_t, url=last_u):
+                return {"ok": False, "title": last_t, "url": last_u,
+                        "waitSec": elapsed, "sorry": True, "challenge": False,
+                        "classification": TEMPORARY_EBAY_SERVER_FAILURE,
+                        "routeClass": TEMPORARY_EBAY_SERVER_FAILURE}
+            if not ordinary_search_matches_job_query(query, last_u, market):
+                # Title and URL can update on different ticks. Keep polling
+                # within the existing budget, never submit again.
+                continue
             return {
-                "ok": ok,
+                "ok": True,
                 "title": last_t,
                 "url": last_u,
                 "waitSec": elapsed,
                 "sorry": False,
                 "challenge": False,
-                "ordinaryResults": ok,
-                "routeClass": ORDINARY_RESULTS_CONFIRMED if ok else "SEARCH_RESULTS_NOT_CONFIRMED",
+                "ordinaryResults": True,
+                "routeClass": ORDINARY_RESULTS_CONFIRMED,
             }
     last_u = cdp_active_url() or omnibox_url()
     if is_ebay_sorry_page(title=last_t, url=last_u):
@@ -790,7 +804,7 @@ def _type_and_confirm(query: str, layout: dict, g: dict, tag: str, attempt: int,
     """Type into the visible search field. Never click page-body (Live promo tiles)."""
     fx, fy = layout["field_click"]
     ts = {"fieldClick": time.time(), "xy": [fx, fy]}
-    # Dismiss overlays without navigating: Escape only — Ceruledge forensic showed
+    # Dismiss overlays without navigating: Escape only â€” Ceruledge forensic showed
     # body-center click (x+600,y+400) landed on an eBay Live tile and scoped search to Live.
     clear_modifiers()
     sh("xdotool key --clearmodifiers Escape")
@@ -830,7 +844,7 @@ def _recover_from_live_before_submit(g: dict, diag: dict, timings: GuiAttemptTim
     diag["liveSurfaceDetectedBeforeSubmit"] = True
     diag["liveSurfaceUrl"] = url
     diag["surfaceLeakClass"] = LOCAL_SEARCH_SURFACE_STATE_LEAK
-    # Do not submit Live-scoped search — recover via homepage omnibox (allowed domain root).
+    # Do not submit Live-scoped search â€” recover via homepage omnibox (allowed domain root).
     navigate_omnibox_home()
     g2 = chrome_geom()
     activate(g2)
@@ -1040,7 +1054,7 @@ def gui_search(
     ready, reason = search_page_ready(url=url0, title=t0, search_button_found=bool(btn))
     if not ready:
         # Pre-submit marketplace Error/Sorry pages must not look like a missing
-        # local search input — they open market-scoped cooldown, unconsumed.
+        # local search input â€” they open market-scoped cooldown, unconsumed.
         error_page = is_ebay_error_page(title=t0, url=url0) or reason == "ebay_error_page"
         sorry_page = is_ebay_sorry_page(title=t0, url=url0) or reason == "ebay_sorry_error_page"
         if error_page or sorry_page:
@@ -1113,7 +1127,7 @@ def gui_search(
     diag["layoutAfterCategory"] = layout
     diag["buttonAfterCategory"] = {"x": bx, "y": by, "w": bw}
 
-    # SEARCH_SURFACE_VALIDATED before any typing — do not trust prior card left a valid surface.
+    # SEARCH_SURFACE_VALIDATED before any typing â€” do not trust prior card left a valid surface.
     origin_url = cdp_active_url() or str(diag.get("urlBeforeSearch") or "")
     origin_title = title()
     gate, fail = _validate_surface_or_fail(
@@ -1209,7 +1223,7 @@ def gui_search(
     timings.mark("T3_search_input_focused", ts0.get("fieldClick"))
     if visible:
         timings.mark("T4_query_visible_confirmed", ts0.get("typed"))
-    # Re-assert surface after typing — Ceruledge leak happened between pretype and typed.
+    # Re-assert surface after typing â€” Ceruledge leak happened between pretype and typed.
     post_type_url = str(ts0.get("urlAfterType") or cdp_active_url() or "")
     if url_is_ebay_live_surface(post_type_url) or not gate.surface_validated:
         gate.surface_validated = False
