@@ -32,6 +32,9 @@ jobs:
       - name: Ordinary search versus sold-page contract and shell line endings
         run: python -m unittest discover -s tests -p "test_pricing_search_stage_contract.py" -v
 
+      - name: Local startup gate and safety caps
+        run: python -m unittest discover -s tests -p "test_pricing_runtime_startup_contract.py" -v
+
       - name: Browser preflight tests (loopback fixture only)
         run: python -m unittest discover -s tests -p "test_inspect_pricing_browser_session.py" -v
 
