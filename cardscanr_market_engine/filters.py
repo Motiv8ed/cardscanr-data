@@ -88,7 +88,7 @@ GRADED_TERMS = (
     " psa 9 ",
 )
 GRADED_SIGNAL_RE = re.compile(
-    r"\b(?:psa|bgs|cgc|sgc|ace)\s*(?:10|9\.5|9|8\.5|8)\b|\bgem\s+mint\b|\bmint\s*10\b|\bgraded\b|\bslabs?\b",
+    r"\b(?:psa|bgs|cgc|sgc|ace)\s*(?:10|[1-9](?:\.5)?)(?![\d./])\b|\bgem\s+mint\b|\bmint\s*10\b|\bgraded\b|\bslabs?\b",
     flags=re.IGNORECASE,
 )
 CONDITION_ONLY_TITLES = frozenset(
@@ -149,7 +149,7 @@ NON_HOLO_RE = re.compile(r"\b(?:non[\s-]+holo|regular|normal)\b", flags=re.IGNOR
 HOLO_RE = re.compile(r"\b(?:holo|holographic|holofoil)\b", flags=re.IGNORECASE)
 MIRROR_MASTERBALL_HOLO_RE = re.compile(r"\b(?:mirror[\s-]+holo|master\s*ball|masterball)\b", flags=re.IGNORECASE)
 MULTI_CARD_COUNT_RE = re.compile(
-    r"\b(?:x\s*(?:10|[2-9][0-9]|[1-9][0-9]{2,})|(?:10|[2-9][0-9]|[1-9][0-9]{2,})\s*(?:x|pcs?|cards?))\b",
+    r"\b(?:x\s*(?:[2-9]|[1-9][0-9]+)(?![\d./])|(?:[2-9]|[1-9][0-9]+)\s*(?:x|pcs?|cards))\b",
     flags=re.IGNORECASE,
 )
 JAPANESE_TEXT_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")

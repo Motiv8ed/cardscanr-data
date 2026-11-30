@@ -80,6 +80,28 @@ class FilterTests(unittest.TestCase):
         self.assertFalse(evaluated[0].included_in_estimate)
         self.assertEqual(evaluated[0].rejection_reason, "graded_for_raw_request")
 
+    def test_rejects_compact_lower_grade_slab_for_raw_request(self) -> None:
+        for label in ("PSA5", "CGC7.5", "BGS3", "SGC1", "ACE6"):
+            with self.subTest(label=label):
+                result = filter_comps(sample_price_key(), [
+                    sold_comp(f"Charizard Base Set 4 {label} Pokemon Card", 50.0)
+                ])[0]
+                self.assertEqual(result.rejection_reason, "graded_for_raw_request")
+
+    def test_rejects_small_explicit_multi_card_quantities(self) -> None:
+        for quantity in ("x5", "x 6", "7x", "8 cards", "9 pcs", "15 cards"):
+            with self.subTest(quantity=quantity):
+                result = filter_comps(sample_price_key(), [
+                    sold_comp(f"Charizard Base Set 4 Pokemon Card {quantity}", 50.0)
+                ])[0]
+                self.assertEqual(result.rejection_reason, "likely_bundle_lot")
+
+    def test_single_card_number_is_not_a_quantity(self) -> None:
+        result = filter_comps(sample_price_key(), [
+            sold_comp("Charizard Base Set 4/102 Pokemon Card", 50.0)
+        ])[0]
+        self.assertTrue(result.included_in_estimate, result.rejection_reason)
+
     def test_rejects_obvious_outlier(self) -> None:
         comps = [
             sold_comp("Charizard Base Set 4 raw sold comp 1", 20.0, source_listing_id="a"),

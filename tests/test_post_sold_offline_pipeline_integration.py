@@ -287,7 +287,8 @@ class OfflineSoldPipelineIntegrationTests(unittest.TestCase):
                     confidence="medium",
                     sample_size=4,
                 )
-            ]
+            ],
+            now=datetime(2026, 10, 1, tzinfo=timezone.utc),
         )
         self.assertEqual(selected.price, 2.56)
         self.assertEqual(selected.provider, "ebay_browser")
