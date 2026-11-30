@@ -29,6 +29,7 @@ def evaluated(total_price: float, *, included: bool = True, score: float = 0.9, 
             sold_date=datetime(2026, 5, 20, tzinfo=timezone.utc),
             listing_url="https://example.test/listing",
             condition_text="Raw",
+            raw_metadata={"collector_number_match_quality": "full", "set_name_match": True},
         ),
         included_in_estimate=included,
         rejection_reason=reason,
@@ -58,7 +59,7 @@ def evaluated_prices(
             sold_date=sold_date or datetime(2026, 5, 20, tzinfo=timezone.utc),
             listing_url="https://example.test/listing",
             condition_text="Raw",
-            raw_metadata=raw_metadata or {},
+            raw_metadata={"collector_number_match_quality": "full", "set_name_match": True} if raw_metadata is None else raw_metadata,
         ),
         included_in_estimate=included,
         rejection_reason=reason,
@@ -188,6 +189,31 @@ class PricingStatsTests(unittest.TestCase):
         self.assertEqual(stats.clean_recent_comp_count, 0)
         self.assertEqual(stats.clean_stale_comp_count, 1)
         self.assertEqual(stats.sold_listing_recency_threshold_days, 180)
+
+    def test_stale_exact_sales_cannot_raise_current_confidence(self) -> None:
+        now = datetime(2026, 11, 30, tzinfo=timezone.utc)
+        stats = calculate_pricing_stats(
+            [evaluated_prices(100 + i, 0, sold_date=datetime(2025, 5, 1, tzinfo=timezone.utc))
+             for i in range(8)], now=now, config=config(),
+        )
+        self.assertEqual(stats.confidence, "low")
+        self.assertIsNone(stats.recommended_price)
+        self.assertEqual(stats.clean_stale_comp_count, 8)
+
+    def test_current_recommendation_excludes_stale_sales(self) -> None:
+        now = datetime(2026, 11, 30, tzinfo=timezone.utc)
+        comps = [evaluated_prices(100 + i, 0, sold_date=datetime(2025, 5, 1, tzinfo=timezone.utc))
+                 for i in range(8)]
+        comps.append(evaluated_prices(20, 2, sold_date=now))
+        stats = calculate_pricing_stats(comps, now=now, config=config())
+        self.assertEqual(stats.confidence, "low")
+        self.assertEqual(stats.recommended_price, 20)
+        self.assertEqual(stats.landed_recommended_price, 22)
+        self.assertEqual(stats.price_reliability, "single_comp_low_confidence")
+        self.assertEqual(stats.clean_recent_comp_count, 1)
+        self.assertEqual(stats.clean_stale_comp_count, 8)
+        self.assertIn("stale_comps_excluded_from_current_estimate", stats.confidence_warnings)
+        self.assertGreater(stats.median_price, 100)
 
     def test_missing_sold_date_is_not_treated_as_recent_evidence(self) -> None:
         comp = SoldComp(

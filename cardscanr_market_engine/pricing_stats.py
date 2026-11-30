@@ -90,16 +90,16 @@ def calculate_pricing_stats(
     ]
     single_clean_comp_only = len(included) == 1
     stale_evidence_only = bool(included) and len(recent_included) == 0
-    average_match_score = mean([item.match_score for item in included]) if included else 0.0
+    average_match_score = mean([item.match_score for item in recent_included]) if recent_included else 0.0
     strong_exact_count = sum(
         1
-        for item in included
+        for item in recent_included
         if float(item.match_score or 0) >= 0.75
         and str(item.comp.raw_metadata.get("collector_number_match_quality") or "") in {"full", "short_from_full", "short"}
         and bool(item.comp.raw_metadata.get("set_name_match"))
     )
     confidence = determine_confidence(
-        included_count=len(included),
+        included_count=len(recent_included),
         average_match_score=average_match_score,
         strong_exact_count=strong_exact_count,
     )
@@ -125,6 +125,8 @@ def calculate_pricing_stats(
             confidence_warnings.append("stale_single_comp")
     if stale_evidence_only:
         confidence_warnings.append("stale_evidence_only")
+    elif stale_included:
+        confidence_warnings.append("stale_comps_excluded_from_current_estimate")
     if spread_ratio is not None and spread_ratio > 3 and len(included) < 10:
         confidence_warnings.append("wide_item_price_spread_small_sample")
         if confidence == "high":
@@ -203,11 +205,12 @@ def calculate_pricing_stats(
     landed_low_price = round_money(min(landed_prices))
     landed_high_price = round_money(max(landed_prices))
     price_reliability = "reliable"
-    recommended_price = item_median_price
-    item_recommended_price = item_median_price
-    landed_recommended_price = landed_median_price
+    # Preserve historical distributions, but base current recommendations only on recent sales.
+    recommended_price = round_money(median([item.comp.sold_price for item in recent_included])) if recent_included else None
+    item_recommended_price = recommended_price
+    landed_recommended_price = round_money(median([item.comp.total_price for item in recent_included])) if recent_included else None
     price_basis = "item_price"
-    if single_clean_comp_only:
+    if len(recent_included) == 1:
         price_reliability = "single_comp_low_confidence"
     if stale_evidence_only:
         price_reliability = "stale_single_comp" if single_clean_comp_only else "stale_evidence_only"
