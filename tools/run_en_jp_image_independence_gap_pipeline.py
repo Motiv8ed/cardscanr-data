@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import subprocess
+import sqlite3
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -24,7 +25,34 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools.verify_en_jp_image_independence_closeout import verify
-from filelock import FileLock, Timeout
+from contextlib import contextmanager
+
+
+class Timeout(RuntimeError):
+    """Another coordinator holds the local SQLite writer lock."""
+
+
+@contextmanager
+def FileLock(path: str, timeout: int = 0):
+    # SQLite releases its operating-system locks after a process crash.
+    # This small ledger is separate from every CardScanR catalogue database.
+    p = Path(path)
+    if p.is_symlink():
+        raise ValueError("unsafe_pipeline_lock")
+    conn = sqlite3.connect(str(p), timeout=timeout, isolation_level=None)
+    try:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+                raise Timeout("artwork_pipeline_busy") from exc
+            raise
+        try:
+            yield
+        finally:
+            conn.rollback()
+    finally:
+        conn.close()
 
 
 def utc_now() -> str:
