@@ -62,6 +62,15 @@ function Set-LiveEbayWorkerEnvironment {
     }
 }
 
+# Scheduled native Windows rollout is AU-only until other markets are verified.
+# Process-local configuration only: no browser startup, task changes or gate writes.
+function Set-NativeWindowsPricingRuntimeScope {
+    $env:EBAY_BROWSER_NAV_MODE = "desktop_win32"
+    $env:MARKET_WORKER_ALLOWED_MARKETS = "AU"
+    $env:MARKET_SCHEDULER_ALLOWED_MARKETS = "AU"
+    [Environment]::SetEnvironmentVariable("MARKET_EBAY_FALLBACK_MARKETPLACES", "", "Process")
+}
+
 function Write-LiveEbayWorkerConfigSummary {
     param(
         [Parameter(Mandatory = $true)][string]$ProfilePath,
