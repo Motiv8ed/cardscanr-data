@@ -159,6 +159,35 @@ def _fetch(price_key_id: str, attempt_id: str):
     return provider.fetch_comps(request)
 
 
+def _safe_navigation_failure(exc: ProviderError) -> dict:
+    """Keep only known local stage/error codes, never raw page or account data."""
+    diagnostics = exc.diagnostics if isinstance(exc.diagnostics, dict) else {}
+    nav = diagnostics.get("desktopNav")
+    if not isinstance(nav, dict):
+        return {}
+    search = nav.get("search")
+    if not isinstance(search, dict):
+        return {}
+    stage = search.get("stage")
+    code = search.get("resultCode")
+    result = {}
+    if isinstance(stage, str) and stage in {
+        "initial", "search_form", "submit", "results_and_sold_control",
+        "sold_click", "sold_result_verification", "complete",
+    }:
+        result["navigationStage"] = stage
+    if isinstance(code, str) and code in {
+        "WINDOWS_PRICING_PAGE_NOT_CONFIRMED", "SOLD_CONTROL_CHANGED",
+        "SOLD_CONTROL_OR_BROWSER_OWNER_UNVERIFIED",
+        "Rendered pricing control changed or is obscured",
+        "SOLD_STATE_NOT_VERIFIED", "MARKETPLACE_WORK_GATE_BLOCKED",
+        "CHALLENGE_REQUIRED", "EBAY_AUTH_REQUIRED",
+        "TEMPORARY_EBAY_SERVER_FAILURE", "UNEXPECTED_PRICING_ORIGIN",
+    }:
+        result["navigationCode"] = code
+    return result
+
+
 def run_native_recovery(review_file: Path | None, approval: str) -> dict:
     if approval != APPROVAL or review_file is None:
         raise RuntimeError("OWNER_APPROVAL_REQUIRED")
@@ -207,8 +236,8 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
     except FileExistsError:
         raise RuntimeError("OWNER_REVIEW_ALREADY_CONSUMED") from None
     with stream:
-        def write(status):
-            stream.write(json.dumps({"status": status, "attemptId": attempt_id, "incidentId": incident_id}) + "\n")
+        def write(status, details=None):
+            stream.write(json.dumps({"status": status, "attemptId": attempt_id, "incidentId": incident_id, **(details or {})}) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
 
@@ -216,6 +245,7 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
         started = begin_probe(market="AU", expected_updated_at=availability["updatedAtUtc"]).to_dict()["updatedAtUtc"]
         from .providers.desktop_win32_ebay_nav import recovery_browser_scope
 
+        failure_details = {}
         with native_probe_scope(started), recovery_browser_scope(
             lambda target: _verify_browser(browser, expires, target),
         ):
@@ -235,6 +265,7 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
                 record_healthy_browser_check(market="AU", from_probe=True, probe_started_at=started)
                 status = "PROBE_HEALTHY_STREAK_PENDING"
             except ProviderError as exc:
+                failure_details = _safe_navigation_failure(exc)
                 from .owned_daily_outcomes import classify_exception_outcome
 
                 if not evaluate_native_browser_work_gate().allowed:
@@ -261,5 +292,5 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
                     status = "PROBE_FAILED_SAFE"
                 except RuntimeError:
                     status = "PROBE_OWNERSHIP_LOST"
-        write(status)
-    return {"status": status, "attemptId": attempt_id}
+        write(status, failure_details)
+    return {"status": status, "attemptId": attempt_id, **failure_details}

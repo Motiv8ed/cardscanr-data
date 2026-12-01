@@ -263,6 +263,7 @@ def navigate_query_to_sold(
     search: dict[str, Any] = {"attemptId": attempt_id, "priceKeyId": price_key_id}
     diagnostics = {"search": search}
     state: dict = {}
+    search["stage"] = "initial"
     submitted = sold_click = False
 
     def result(error=None, *, success=False, sold_dates=0):
@@ -289,6 +290,7 @@ def navigate_query_to_sold(
             if state["url"] == "about:blank" or (reset_homepage and state["url"] != _HOME):
                 _require_gate(market)
                 _open_home(target)
+            search["stage"] = "search_form"
             state = _wait(target, _search_form)
             search["searchInputLocated"] = True
             if state.get("query") != query:
@@ -309,6 +311,7 @@ def navigate_query_to_sold(
             )
             search["searchSubmissionStarted"] = event.to_dict()
             _require_gate(market)
+            search["stage"] = "submit"
             _activate_control(target, state, "submit")
             submitted = True
             search.update(submitted=True, submit="windows_tab_control_click")
@@ -316,24 +319,43 @@ def navigate_query_to_sold(
             def query_matches(s):
                 return query in parse_qs(urlsplit(s["url"]).query).get("_nkw", [])
 
-            state = _wait(target, lambda s: query_matches(s) and "/sch/" in urlsplit(s["url"]).path)
-            if not state.get("sold") or listener_owner() != pid:
+            def ordinary_results(s):
+                return query_matches(s) and "/sch/" in urlsplit(s["url"]).path
+
+            # URL navigation can finish before the asynchronously rendered filter
+            # is present. Wait for the exact control; never broaden selectors or
+            # resubmit the search when the control is missing.
+            search["stage"] = "results_and_sold_control"
+            state = _wait(target, lambda s: ordinary_results(s) and bool(s.get("sold")))
+            if listener_owner() != pid:
                 raise RuntimeError("SOLD_CONTROL_OR_BROWSER_OWNER_UNVERIFIED")
             _require_gate(market)
             _, state = _read(target)
             _check_page(state)
-            if not query_matches(state) or not state.get("sold"):
+            if not ordinary_results(state) or not state.get("sold"):
                 raise RuntimeError("SOLD_CONTROL_CHANGED")
+            search["stage"] = "sold_click"
             _activate_control(target, state, "sold")
             sold_click = True
-            state = _wait(target, lambda s: query_matches(s)
-                          and "1" in parse_qs(urlsplit(s["url"]).query).get("LH_Sold", []))
+
+            # URL alone can precede the rendered sold result rows. Require the
+            # existing independent verifier to pass within the same bounded wait.
+            search["stage"] = "sold_result_verification"
+            def sold_results_ready(s):
+                return (ordinary_results(s)
+                        and "1" in parse_qs(urlsplit(s["url"]).query).get("LH_Sold", [])
+                        and verify_sold_result_state(
+                            url=s["url"], title=s["title"], body_text=s["body"],
+                        )["SOLD_STATE_VERIFIED"])
+
+            state = _wait(target, sold_results_ready)
             diagnostics["sold"] = {"body": state["body"]}
             sold_state = verify_sold_result_state(
                 url=state["url"], title=state["title"], body_text=state["body"],
             )
             if not sold_state["SOLD_STATE_VERIFIED"]:
                 raise RuntimeError("SOLD_STATE_NOT_VERIFIED")
+            search["stage"] = "complete"
             return result(success=True, sold_dates=int(sold_state["soldDateLines"]))
     except Exception as exc:
         error = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__

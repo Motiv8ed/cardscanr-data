@@ -1,0 +1,67 @@
+"""Offline regressions for asynchronously rendered native sold controls."""
+from contextlib import nullcontext
+from types import SimpleNamespace
+from urllib.parse import urlencode
+
+import pytest
+
+from cardscanr_market_engine.providers import desktop_win32_ebay_nav as nav
+
+
+@pytest.mark.parametrize("case", ["delayed", "missing", "no_evidence", "challenge"])
+def test_native_sold_filter_readiness(monkeypatch, case):
+    query = "Golduck 55 151 Pokemon"
+    result_url = nav._ORIGIN + "/sch/i.html?" + urlencode({"_nkw": query})
+    base = {"url": nav._HOME, "title": "Fixture", "body": "", "field": True,
+            "query": query, "form": nav._ORIGIN + "/sch/i.html", "method": "get",
+            "submit": True, "sold": False, "challengeUi": {}}
+    normal = dict(base, url=result_url)
+    control = dict(normal, sold=True)
+    sold_url = dict(control, url=result_url + "&LH_Sold=1")
+    verified = dict(sold_url, body="Sold 1 Dec 2026")
+    # Simulate the new search URL appearing before its filter, and the sold
+    # URL appearing before any independently verifiable sold evidence.
+    states = [base, base, base, normal]
+    if case == "missing":
+        states += [normal]
+    elif case == "challenge":
+        states += [dict(control, title="fixture challenge")]
+    else:
+        states += [control, control, sold_url]
+        if case == "delayed":
+            states += [verified]
+    calls = []
+    emitted = []
+    ticks = iter(range(1000))
+    monkeypatch.setattr(nav.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(nav.time, "sleep", lambda _: None)
+    monkeypatch.setattr(nav, "_read", lambda *_: ("target", states.pop(0) if len(states)>1 else states[0]))
+    monkeypatch.setattr(nav, "_require_gate", lambda _: None)
+    monkeypatch.setattr(nav, "browser_lock", nullcontext)
+    monkeypatch.setattr(nav, "listener_owner", lambda: 42)
+    monkeypatch.setattr(nav, "_window", lambda _: 1)
+    monkeypatch.setattr(nav, "has_search_submission_started", lambda _: False)
+    monkeypatch.setattr(nav, "emit_search_submission_started",
+                        lambda **kw: (emitted.append(kw) or SimpleNamespace(to_dict=lambda: {})))
+    monkeypatch.setattr(nav, "_activate_control", lambda target,state,control,**kw: calls.append(control))
+    original_check = nav._check_page
+    def check(state, **kwargs):
+        if state["title"] == "fixture challenge":
+            raise RuntimeError("CHALLENGE_REQUIRED")
+        original_check(state, **kwargs)
+    monkeypatch.setattr(nav, "_check_page", check)
+    r = nav.navigate_query_to_sold(query, reset_homepage=False,
+                                  attempt_id="fixture", price_key_id="fixture-key")
+    assert len(emitted) == 1
+    assert calls.count("submit") == 1
+    if case == "delayed":
+        assert r.ok and r.sold_state_verified and calls == ["submit", "sold"]
+        assert r.diagnostics["search"]["stage"] == "complete"
+    elif case == "missing":
+        assert not r.ok and calls == ["submit"]
+        assert r.diagnostics["search"]["stage"] == "results_and_sold_control"
+    elif case == "challenge":
+        assert not r.ok and r.challenge and calls == ["submit"]
+    else:
+        assert not r.ok and not r.sold_state_verified and calls == ["submit", "sold"]
+        assert r.diagnostics["search"]["stage"] == "sold_result_verification"

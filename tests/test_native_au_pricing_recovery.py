@@ -321,3 +321,20 @@ def test_reviewed_native_recovery_uses_real_browser_and_capture(reviewed_state, 
         finally:
             chrome.close_browser()
             server.shutdown()
+
+
+def test_recovery_failure_receipt_contains_only_known_navigation_codes():
+    from cardscanr_market_engine.providers.errors import ProviderError
+    exc = ProviderError("not logged", diagnostics={"desktopNav": {
+        "search": {"stage": "sold_click", "resultCode": "WINDOWS_PRICING_PAGE_NOT_CONFIRMED",
+                   "private": "do not retain"},
+        "body": "private page",
+    }})
+    assert recovery._safe_navigation_failure(exc) == {
+        "navigationStage": "sold_click",
+        "navigationCode": "WINDOWS_PRICING_PAGE_NOT_CONFIRMED",
+    }
+    exc = ProviderError("not logged", diagnostics={"desktopNav": {
+        "search": {"stage": ["invalid"], "resultCode": "unknown private string"},
+    }})
+    assert recovery._safe_navigation_failure(exc) == {}
