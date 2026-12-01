@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import re
@@ -138,13 +139,13 @@ def stage(vault, bundle, output):
     require(not output.is_relative_to(vault.parent), "Output must be outside live Vault directory")
     require(not output.is_relative_to(bundle), "Output must be outside input bundle")
     require(output.parent.is_dir(), "Output parent must exist")
-    with readonly(bundle / "vault-delta-private.sqlite") as delta:
+    with closing(readonly(bundle / "vault-delta-private.sqlite")) as delta:
         entries, cards, sets, links = validate_bundle(bundle, delta)
     with tempfile.TemporaryDirectory(prefix=".expansion-stage-", dir=output.parent) as work:
         staged = Path(work) / "candidate"
         staged.mkdir()
         snapshot = staged / "vault-candidate.sqlite"
-        with readonly(vault) as source, sqlite3.connect(snapshot) as target:
+        with closing(readonly(vault)) as source, closing(sqlite3.connect(snapshot)) as target:
             source.backup(target)
             target.row_factory = sqlite3.Row
             target.execute("PRAGMA foreign_keys=ON")
@@ -198,9 +199,7 @@ def stage(vault, bundle, output):
                       "snapshotSha256": None, "productionWrites": 0,
                       "publicationAuthorized": False,
                       "rollback": "Discard this candidate; original Vault was opened read-only."}
-        # Explicitly close SQLite handles before directory rename on Windows.
-        target.close()
-        source.close()
+        # Both SQLite handles are closed before directory rename on Windows.
         report["snapshotSha256"] = digest(snapshot)
         write_json(staged / "receipt.json", report)
         require(not output.exists(), "Output appeared during staging")
