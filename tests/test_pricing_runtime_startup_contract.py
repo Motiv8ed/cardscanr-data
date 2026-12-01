@@ -1,4 +1,7 @@
 import unittest
+import json
+import os
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -34,6 +37,30 @@ class StartupContractTests(unittest.TestCase):
             self.assertNotIn("private", str(preflight.readiness()))
             self.assertEqual(preflight.main(),1)
 
+    @unittest.skipUnless(os.name == "nt", "native PowerShell configuration test")
+    def test_scheduled_native_scope_overrides_stale_process_configuration(self):
+        helper = Path(__file__).resolve().parents[1] / "scripts/live_ebay_worker_config.ps1"
+        shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        script = (
+            ". '" + str(helper).replace("'", "''") + "'; "
+            "Set-NativeWindowsPricingRuntimeScope; "
+            "@{mode=$env:EBAY_BROWSER_NAV_MODE;worker=$env:MARKET_WORKER_ALLOWED_MARKETS;"
+            "scheduler=$env:MARKET_SCHEDULER_ALLOWED_MARKETS;"
+            "fallback=[string]$env:MARKET_EBAY_FALLBACK_MARKETPLACES;"
+            "hold=$env:OWNED_DAILY_FULL_ENABLE;cap=$env:MAX_LIVE_SUBMISSIONS_PER_DAY} "
+            "| ConvertTo-Json -Compress"
+        )
+        env = {**os.environ, "EBAY_BROWSER_NAV_MODE": "linux_x11",
+               "MARKET_WORKER_ALLOWED_MARKETS": "AU,US,GB,CA",
+               "MARKET_SCHEDULER_ALLOWED_MARKETS": "AU,US,GB,CA",
+               "MARKET_EBAY_FALLBACK_MARKETPLACES": "US",
+               "OWNED_DAILY_FULL_ENABLE": "false", "MAX_LIVE_SUBMISSIONS_PER_DAY": "300"}
+        result = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
+                                env=env, capture_output=True, text=True, check=True, timeout=15)
+        self.assertEqual(json.loads(result.stdout), {
+            "mode": "desktop_win32", "worker": "AU", "scheduler": "AU",
+            "fallback": "", "hold": "false", "cap": "300"})
+
     def test_launcher_caps_and_gate_precede_start(self):
         path=Path(__file__).resolve().parents[1]/"scripts"/"ensure_live_ebay_pricing_runtime.ps1"
         source=path.read_text()
@@ -44,6 +71,10 @@ class StartupContractTests(unittest.TestCase):
                           "MAX_CONSECUTIVE_TRANSIENT_MARKETPLACE_FAILURES":"3",
                           "MAX_TRANSIENT_MARKETPLACE_FAILURES_PER_HOUR":"5"}.items():
             self.assertIn(f'$env:{key} = "{value}"',worker)
+        self.assertLess(worker.index('Set-NativeWindowsPricingRuntimeScope'), worker.index('$preflight ='))
+        scheduler = source.split("function Ensure-Scheduler {", 1)[1].split("function Show-Status", 1)[0]
+        self.assertLess(scheduler.index('Set-NativeWindowsPricingRuntimeScope'), scheduler.index('Start-Process'))
+        self.assertIn('allowedMarkets = $env:MARKET_SCHEDULER_ALLOWED_MARKETS', scheduler)
         self.assertLess(worker.index('if (-not $ready)'),worker.index('Start-Process'))
         self.assertIn('status = "local_browser_preflight_blocked"',worker)
         self.assertLess(worker.index('if ($existing.Count -gt 0)'),worker.index('$preflight ='))

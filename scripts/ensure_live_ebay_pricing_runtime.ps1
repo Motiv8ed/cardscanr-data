@@ -135,7 +135,7 @@ function Ensure-Worker {
     Set-LiveEbayWorkerEnvironment -ProfilePath $profilePath -Headless $false
     $env:EBAY_BROWSER_HEADLESS = "false"
     $env:EBAY_BROWSER_MODE = "headed"
-    $env:MARKET_WORKER_ALLOWED_MARKETS = "AU,US,GB,CA"
+    Set-NativeWindowsPricingRuntimeScope
     $env:MARKET_WORKER_DEFERRED_CHALLENGE_MARKETS = "NONE"
     $env:MARKET_WORKER_CONCURRENCY = "1"
     $env:MARKET_WORKER_MAX_JOBS_PER_RUN = "1"
@@ -225,7 +225,7 @@ function Ensure-Scheduler {
         return
     }
 
-    $env:MARKET_SCHEDULER_ALLOWED_MARKETS = "AU,US,GB,CA"
+    Set-NativeWindowsPricingRuntimeScope
     $env:MARKET_SCHEDULER_MAX_KEYS_PER_RUN = "50"
     $env:MARKET_SCHEDULER_MAX_ENQUEUES_PER_RUN = "10"
     $env:MARKET_SCHEDULER_QUEUE_LOW_WATERMARK = "4"
@@ -263,7 +263,7 @@ function Ensure-Scheduler {
         status = "started"
         stdoutLog = $stdout
         stderrLog = $stderr
-        allowedMarkets = "AU,US,GB,CA"
+        allowedMarkets = $env:MARKET_SCHEDULER_ALLOWED_MARKETS
         maxEnqueuesPerRun = 10
         queueLowWatermark = 4
         queueHighWatermark = 12
