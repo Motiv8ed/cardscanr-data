@@ -58,17 +58,47 @@ COLLECT_CANDIDATES_JS = """
     return { href: link.href || '', anchorText, titleSource };
   };
   const usefulParent = (anchor) => {
-    const selectors = ['li.s-item', '.s-item', '.srp-results li', '[data-view]'];
+    const selectors = ['li.s-card', 'li.s-item', '.s-item', '.srp-results li', '[data-view]'];
     for (const selector of selectors) {
       const node = anchor.closest(selector);
       if (node) return node;
     }
     return anchor.parentElement || anchor;
   };
+  const hasModernCards = !!document.querySelector('li.s-card');
   const seen = new Set();
   const out = [];
   const add = (node, source) => {
     if (!node || out.length >= maxResults) return;
+    const modern = node.closest('li.s-card');
+    if (modern) node = modern;
+    // Do not treat unrelated recommendation or navigation links on a modern
+    // results page as sold listings. Explicit legacy containers remain valid.
+    else if (hasModernCards) {
+      const legacy = node.closest('li.s-item, .s-item');
+      if (!legacy) return;
+      node = legacy;
+    }
+    let modernPrice = '', modernDate = '';
+    if (modern) {
+      // Sold cards can contain three price spans: amount, "to", amount.
+      // Preserve the entire range so the downstream variation guard rejects it.
+      const primary = node.querySelector('.su-card-container__attributes__primary');
+      const groups = primary ? [...primary.querySelectorAll('.s-card__attribute-row')]
+        .filter(row => row.querySelector('.s-card__price')) : [];
+      if (groups.length !== 1) return;
+      const parts = [...groups[0].querySelectorAll('.s-card__price')]
+        .filter(e => !e.querySelector('.s-card__price') && e.getClientRects().length
+          && getComputedStyle(e).visibility === 'visible'
+          && !getComputedStyle(e).textDecorationLine.includes('line-through'))
+        .map(e => norm(e.innerText)).filter(Boolean);
+      if (parts.length !== 1 && !(parts.length === 3 && /^to$/i.test(parts[1]))) return;
+      modernPrice = parts.join(' ');
+      const dates = [...node.querySelectorAll('.s-card__caption')]
+        .map(e => norm(e.innerText)).filter(t => /^Sold\\s+\\d/i.test(t));
+      if (dates.length !== 1) return;
+      modernDate = dates[0];
+    }
     const link = hrefOf(node);
     if (!link.href || !link.href.includes('/itm/')) return;
     const key = link.href.split('?')[0];
@@ -93,16 +123,16 @@ COLLECT_CANDIDATES_JS = """
       href: link.href,
       anchorText: link.anchorText,
       title: structuredTitle,
-      titleSource: structuredTitle ? 's-item__title' : (link.titleSource || ''),
-      priceText: textOf(node, ['.s-item__price', '.s-item__detail--primary']),
+      titleSource: structuredTitle ? (modern ? 's-card__title' : 's-item__title') : (link.titleSource || ''),
+      priceText: modernPrice || textOf(node, ['.s-item__price', '.s-item__detail--primary']),
       shippingText: textOf(node, ['.s-item__shipping', '.s-item__logisticsCost']),
-      soldDateText: textOf(node, ['.s-item__title--tagblock .POSITIVE', '.s-item__caption--row', '.s-item__caption']),
-      conditionText: textOf(node, ['.SECONDARY_INFO', '.s-item__subtitle']),
+      soldDateText: modernDate || textOf(node, ['.s-item__title--tagblock .POSITIVE', '.s-item__caption--row', '.s-item__caption']),
+      conditionText: textOf(node, ['.s-card__subtitle', '.SECONDARY_INFO', '.s-item__subtitle']),
       itemLocationText: textOf(node, ['.s-item__location', '.s-item__itemLocation', '.s-item__seller-info-text']),
       text
     });
   };
-  for (const selector of ['li.s-item', '.s-item', '.srp-results li']) {
+  for (const selector of ['li.s-card', 'li.s-item', '.s-item', '.srp-results li']) {
     document.querySelectorAll(selector).forEach((node) => add(node, selector));
   }
   document.querySelectorAll('a[href*="/itm/"]').forEach((anchor) => add(usefulParent(anchor), 'a[href*="/itm/"]'));
