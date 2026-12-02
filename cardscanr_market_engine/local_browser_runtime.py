@@ -496,10 +496,12 @@ def probe_pre_live_runtime(
                 _, state = _read()
                 _check_page(state, allow_blank=True)
                 result.update(cdpReady=True, chromeWindowReady=True)
-                if state.get("visibility") != "visible":
-                    result["reasonCodes"] = ["NATIVE_PRICING_TAB_HIDDEN"]
+                visibility = state.get("visibility")
+                if visibility not in {"visible", "hidden"}:
+                    result["reasonCodes"] = ["NATIVE_PRICING_TAB_STATE_UNKNOWN"]
                     return result
-                result.update(ready=True, pricingTabVisible=True, reasonCodes=[])
+                result.update(ready=True, pricingTabVisible=visibility == "visible",
+                              pricingTabVisibility=visibility, reasonCodes=[])
         except Exception:
             pass
         return result

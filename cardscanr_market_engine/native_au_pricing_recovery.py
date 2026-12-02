@@ -108,8 +108,8 @@ def _assert_reviewed_browser(expected: dict, expires: datetime) -> None:
     _verify_browser(expected, expires)
     target, page = _read(expected["targetId"])
     _check_page(page)
-    from .providers.desktop_win32_ebay_nav import _require_visible_tab
-    _require_visible_tab(page)
+    from .providers.desktop_win32_ebay_nav import _require_known_tab_state
+    _require_known_tab_state(page)
     if not urlsplit(page["url"]).path.startswith(("/sch/", "/itm/")):
         raise RuntimeError("REVIEWED_NORMAL_AU_PAGE_REQUIRED")
     _verify_browser(expected, expires, target)
@@ -180,7 +180,7 @@ def _safe_navigation_failure(exc: ProviderError) -> dict:
         result["navigationStage"] = stage
     if isinstance(code, str) and code in {
         "WINDOWS_PRICING_PAGE_NOT_CONFIRMED", "SOLD_CONTROL_CHANGED",
-        "NATIVE_PRICING_TAB_HIDDEN",
+        "NATIVE_PRICING_TAB_HIDDEN", "NATIVE_PRICING_TAB_STATE_UNKNOWN",
         "SOLD_CONTROL_OR_BROWSER_OWNER_UNVERIFIED",
         "Rendered pricing control changed or is obscured",
         "SOLD_STATE_NOT_VERIFIED", "MARKETPLACE_WORK_GATE_BLOCKED",
