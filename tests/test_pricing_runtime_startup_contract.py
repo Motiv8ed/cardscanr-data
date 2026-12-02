@@ -61,6 +61,13 @@ class StartupContractTests(unittest.TestCase):
             "mode": "desktop_win32", "worker": "AU", "scheduler": "AU",
             "fallback": "", "hold": "false", "cap": "300"})
 
+    def test_hidden_launcher_resolves_script_relative_to_itself(self):
+        source = (Path(__file__).resolve().parents[1] / "scripts" / "ensure_live_ebay_pricing_runtime_hidden.vbs").read_text(encoding="utf-8-sig")
+        self.assertIn('fso.GetParentFolderName(WScript.ScriptFullName)', source)
+        self.assertIn('If Not fso.FileExists(ps1) Then WScript.Quit 2', source)
+        self.assertNotIn('D:\\cardscanr-data', source)
+        self.assertIn('sh.Run cmd, 0, True', source)
+
     def test_launcher_caps_and_gate_precede_start(self):
         path=Path(__file__).resolve().parents[1]/"scripts"/"ensure_live_ebay_pricing_runtime.ps1"
         source=path.read_text()

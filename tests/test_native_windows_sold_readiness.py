@@ -8,13 +8,13 @@ import pytest
 from cardscanr_market_engine.providers import desktop_win32_ebay_nav as nav
 
 
-@pytest.mark.parametrize("case", ["delayed", "missing", "no_evidence", "challenge"])
+@pytest.mark.parametrize("case", ["delayed", "missing", "no_evidence", "challenge", "hidden"])
 def test_native_sold_filter_readiness(monkeypatch, case):
     query = "Golduck 55 151 Pokemon"
     result_url = nav._ORIGIN + "/sch/i.html?" + urlencode({"_nkw": query})
     base = {"url": nav._HOME, "title": "Fixture", "body": "", "field": True,
             "query": query, "form": nav._ORIGIN + "/sch/i.html", "method": "get",
-            "submit": True, "sold": False, "challengeUi": {}}
+            "submit": True, "sold": False, "challengeUi": {}, "visibility": "visible"}
     normal = dict(base, url=result_url)
     control = dict(normal, sold=True)
     sold_url = dict(control, url=result_url + "&LH_Sold=1")
@@ -30,6 +30,7 @@ def test_native_sold_filter_readiness(monkeypatch, case):
         states += [control, control, sold_url]
         if case == "delayed":
             states += [verified]
+    if case == "hidden": states = [dict(base, visibility="hidden")]
     calls = []
     emitted = []
     ticks = iter(range(1000))
@@ -52,6 +53,10 @@ def test_native_sold_filter_readiness(monkeypatch, case):
     monkeypatch.setattr(nav, "_check_page", check)
     r = nav.navigate_query_to_sold(query, reset_homepage=False,
                                   attempt_id="fixture", price_key_id="fixture-key")
+    if case == "hidden":
+        assert not r.ok and r.error == "NATIVE_PRICING_TAB_HIDDEN"
+        assert not emitted and not calls
+        return
     assert len(emitted) == 1
     assert calls.count("submit") == 1
     if case == "delayed":
