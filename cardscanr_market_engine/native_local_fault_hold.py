@@ -4,6 +4,7 @@ A timed-out input has uncertain delivery. Never replay it or let the queue
 consume more cards. This hold has no automatic expiry or restart reset.
 """
 from __future__ import annotations
+import hashlib
 import json
 import os
 from datetime import datetime, timezone
@@ -76,3 +77,30 @@ def preclaim_readiness() -> str | None:
     except Exception:
         return "PRECLAIM_NATIVE_BROWSER_UNRESPONSIVE"
     return None
+
+
+def hold_digest(path: Path) -> str | None:
+    """Bind recovery to the exact persistent hold, never an unreadable record."""
+    code = read_hold(path)
+    if code is None:
+        return None
+    if code not in LOCAL_CODES:
+        raise RuntimeError("LOCAL_HOLD_REVIEW_REQUIRED")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def archive_verified_hold(path: Path, *, expected_digest: str, attempt_id: str) -> None:
+    """Called only by the successful owner-reviewed recovery transaction.
+
+    The worker must be quiescent. Archive (do not discard) the original hold.
+    An unexpected replacement or existing archive must leave pricing held.
+    """
+    if not attempt_id or not attempt_id.startswith("native-recovery-"):
+        raise RuntimeError("LOCAL_HOLD_RECOVERY_ATTEMPT_INVALID")
+    if hold_digest(path) != expected_digest:
+        raise RuntimeError("LOCAL_HOLD_CHANGED_DURING_RECOVERY")
+    archive = path.with_name(path.stem + ".recovered-" + attempt_id + ".json")
+    if archive.exists():
+        raise RuntimeError("LOCAL_HOLD_RECOVERY_ARCHIVE_EXISTS")
+    # Windows rename refuses an existing destination. No replacement of history.
+    path.rename(archive)

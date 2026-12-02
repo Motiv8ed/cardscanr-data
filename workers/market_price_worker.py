@@ -592,6 +592,14 @@ def run_worker_loop(
                     if local_hold:
                         persist_hold(local_hold_path, local_hold)
             if local_hold:
+                # Request a reviewed probe only by tightening an otherwise healthy gate.
+                # Existing cooldowns, challenges and in-flight probes win the race.
+                if worker_state == "SELECTING" and str(gate_info.get("availabilityState")) == "HEALTHY":
+                    from cardscanr_market_engine.ebay_availability import request_native_local_recovery_probe
+                    try:
+                        request_native_local_recovery_probe()
+                    except RuntimeError:
+                        pass  # An intervening marketplace hold must remain intact.
                 logger(f"[market-engine] cycle={cycle} status=LOCAL_RUNTIME_HOLD reason={local_hold} no provider")
                 _emit_gated_heartbeat(runner, config, cycle=cycle, started_at=started_at,
                     state="local_runtime_hold", reason=local_hold,

@@ -22,18 +22,23 @@ def input_step(stage, action):
         raise RuntimeError(f"SOLD_INPUT_{stage}_ERROR") from None
 
 
+# Allow a bounded acknowledgement window for the same input command when
+# Chrome is busy. Never resend an uncertain command or change focus/visibility.
+INPUT_ACK_TIMEOUT_SECONDS = 12.0
+
+
 def click_once(session, point, *, confirm_before_press, trace=None):
     x, y = point
-    input_step("MOVE", lambda: session.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, timeout=4))
+    input_step("MOVE", lambda: session.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, timeout=INPUT_ACK_TIMEOUT_SECONDS))
     time.sleep(0.03)
     confirm_before_press()
     input_step("PRESS", lambda: session.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y,
-                 "button": "left", "buttons": 1, "clickCount": 1}, timeout=4))
+                 "button": "left", "buttons": 1, "clickCount": 1}, timeout=INPUT_ACK_TIMEOUT_SECONDS))
     if trace is not None:
         trace.bump("pressAcknowledged")
     time.sleep(0.06)
     input_step("RELEASE", lambda: session.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y,
-                 "button": "left", "buttons": 0, "clickCount": 1}, timeout=4))
+                 "button": "left", "buttons": 0, "clickCount": 1}, timeout=INPUT_ACK_TIMEOUT_SECONDS))
     if trace is not None:
         trace.bump("releaseAcknowledged")
     time.sleep(0.03)
