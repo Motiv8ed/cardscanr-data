@@ -97,3 +97,10 @@ def test_real_cdp_passive_click_and_document_trace(mode):
                     except subprocess.TimeoutExpired: proc.terminate();proc.wait(timeout=5)
     finally:
         server.shutdown();server.server_close()
+
+
+@pytest.mark.parametrize("changes,expected", [({}, "LOCAL_INPUT_DELIVERY_UNCONFIRMED"), ({"http429": True}, "MARKETPLACE_RESPONSE_REVIEW_REQUIRED"), ({"traceIncomplete": True}, "TRACE_INCOMPLETE"), ({"documentRequests": 1}, "DOCUMENT_NAVIGATION_REVIEW_REQUIRED"), ({"anyTrustedClick": 1}, "CLICK_WITHOUT_DOCUMENT_NAVIGATION"), ({"anyPointerDown": None}, "INPUT_EVIDENCE_INSUFFICIENT")])
+def test_supervisor_diagnosis(changes, expected):
+    from cardscanr_market_engine.providers.native_sold_trace import recovery_diagnosis
+    trace = dict(traceReady=True, traceIncomplete=False, pressAcknowledged=1, releaseAcknowledged=1, anyPointerDown=0, anyPointerUp=0, anyTrustedClick=0, documentRequests=0, polls=68)
+    assert recovery_diagnosis({**trace, **changes}) == expected

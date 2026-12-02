@@ -113,3 +113,21 @@ class NativeSoldTrace:
         finally:
             self.session.close()
         return safe_trace(self.data)
+
+
+def recovery_diagnosis(raw):
+    """Conservative classification for supervisors; never authorizes a request."""
+    trace = safe_trace(raw)
+    if any(trace.get(k) is True for k in ("http403", "http429", "http5xx")):
+        return "MARKETPLACE_RESPONSE_REVIEW_REQUIRED"
+    if trace.get("traceReady") is not True or trace.get("traceIncomplete") is not False:
+        return "TRACE_INCOMPLETE"
+    if trace.get("documentRequests", 0) > 0:
+        return "DOCUMENT_NAVIGATION_REVIEW_REQUIRED"
+    if trace.get("anyTrustedClick", 0) > 0:
+        return "CLICK_WITHOUT_DOCUMENT_NAVIGATION"
+    if (trace.get("pressAcknowledged") == 1 and trace.get("releaseAcknowledged") == 1
+            and all(trace.get(k) == 0 for k in ("anyPointerDown", "anyPointerUp", "anyTrustedClick", "documentRequests"))
+            and trace.get("polls", 0) >= 3):
+        return "LOCAL_INPUT_DELIVERY_UNCONFIRMED"
+    return "INPUT_EVIDENCE_INSUFFICIENT"

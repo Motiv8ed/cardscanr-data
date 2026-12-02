@@ -110,8 +110,17 @@ def _assert_reviewed_browser(expected: dict, expires: datetime) -> None:
     _check_page(page)
     from .providers.desktop_win32_ebay_nav import _require_known_tab_state
     _require_known_tab_state(page)
-    if not urlsplit(page["url"]).path.startswith(("/sch/", "/itm/")):
-        raise RuntimeError("REVIEWED_NORMAL_AU_PAGE_REQUIRED")
+    url = urlsplit(page["url"])
+    # A restarted dedicated browser can begin at the ordinary AU homepage.
+    # Require the signed-in CardScanR greeting and verified normal search form;
+    # do not spend a separate search merely to establish review readiness.
+    if not url.path.startswith(("/sch/", "/itm/")):
+        from .providers.desktop_win32_ebay_nav import _search_form
+        if not (url.scheme == "https" and url.netloc == "www.ebay.com.au"
+                and url.path == "/" and not url.query and not url.fragment
+                and "G'day CardScanR!" in page.get("body", "").splitlines()[:60]
+                and _search_form(page)):
+            raise RuntimeError("REVIEWED_NORMAL_AU_PAGE_REQUIRED")
     _verify_browser(expected, expires, target)
 
 
@@ -192,6 +201,8 @@ def _safe_navigation_failure(exc: ProviderError) -> dict:
     trace = safe_trace(search.get("soldTrace"))
     if trace:
         result["soldTrace"] = trace
+        from .providers.native_sold_trace import recovery_diagnosis
+        result["recoveryDiagnosis"] = recovery_diagnosis(trace)
     return result
 
 
