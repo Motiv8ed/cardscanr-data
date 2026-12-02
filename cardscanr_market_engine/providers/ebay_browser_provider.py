@@ -2653,7 +2653,11 @@ class EbayBrowserSoldCompsProvider:
 
         self._live_ebay_navigation_count = 0
         au_resilience = au_variant_resilience_enabled(market_country=request.market_country)
-        search_queries = build_provider_search_queries(request, max_attempts=_max_query_attempts())
+        # Native Windows has one durable submission identity per job. A variant
+        # fallback would reuse that consumed identity and discard a healthy capture.
+        # Do not mint another attempt or retry a marketplace error here.
+        native_single_attempt = self._desktop_nav_mode_enabled() and not self._linux_x11_nav_mode_enabled()
+        search_queries = build_provider_search_queries(request, max_attempts=1 if native_single_attempt else _max_query_attempts())
         attempts: list[tuple[ProviderSearchQuery, ProviderResult]] = []
         failed_attempts: list[dict[str, Any]] = []
         aggregate_comps: list[SoldComp] = []
@@ -3124,7 +3128,7 @@ class EbayBrowserSoldCompsProvider:
             )
 
         nav = _run_set_sweep_nav()
-        if au_resilience:
+        if au_resilience and linux_nav:
             nav_diag_pre = nav.diagnostics if isinstance(nav.diagnostics, dict) else {}
             sold_pre = (
                 nav_diag_pre.get("sold") if isinstance(nav_diag_pre.get("sold"), dict) else {}
@@ -3476,7 +3480,7 @@ class EbayBrowserSoldCompsProvider:
                 )
 
             nav = _run_desktop_nav_with_budget()
-            if au_resilience:
+            if au_resilience and self._linux_x11_nav_mode_enabled():
                 nav_diag_pre = nav.diagnostics if isinstance(nav.diagnostics, dict) else {}
                 sold_pre = (
                     nav_diag_pre.get("sold") if isinstance(nav_diag_pre.get("sold"), dict) else {}
