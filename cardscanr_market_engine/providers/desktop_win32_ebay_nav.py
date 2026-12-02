@@ -161,7 +161,7 @@ def _open_home(target: str) -> None:
         session.close()
 
 
-def _activate_control(target: str, state: dict, control: str, *, query: str = "") -> None:
+def _activate_control(target: str, state: dict, control: str, *, query: str = "", trace=None) -> None:
     """Send input to one verified Chrome tab, with no Windows cursor or focus APIs."""
     if control not in {"field", "submit", "sold"}:
         raise ValueError("Unknown pricing control")
@@ -243,8 +243,12 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
             x, y = activated
             session.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y,
                          "button": "left", "buttons": 1, "clickCount": 1}, timeout=4)
+            if trace is not None:
+                trace.bump("pressAcknowledged")
             session.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y,
                          "button": "left", "buttons": 0, "clickCount": 1}, timeout=4)
+            if trace is not None:
+                trace.bump("releaseAcknowledged")
             return
         if activated is not True:
             raise RuntimeError("Rendered pricing control changed or is obscured")
@@ -413,7 +417,7 @@ def navigate_query_to_sold(
                 except Exception:
                     trace.data["traceIncomplete"] = True
                     raise RuntimeError("SOLD_TRACE_ARM_FAILED") from None
-            _activate_control(target, state, "sold")
+            _activate_control(target, state, "sold", trace=trace)
             sold_click = True
 
             # URL alone can precede the rendered sold result rows. Require the
