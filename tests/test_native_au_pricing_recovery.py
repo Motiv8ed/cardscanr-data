@@ -338,3 +338,22 @@ def test_recovery_failure_receipt_contains_only_known_navigation_codes():
         "search": {"stage": ["invalid"], "resultCode": "unknown private string"},
     }})
     assert recovery._safe_navigation_failure(exc) == {}
+
+
+@pytest.mark.parametrize("case", ["normal", "signed_out", "wrong_origin", "query", "missing_form", "challenge"])
+def test_fresh_homepage_requires_normal_signed_in_search_form(monkeypatch, case):
+    from cardscanr_market_engine.providers import desktop_win32_ebay_nav as nav
+    browser = {"targetId": "fixture"}
+    page = {"url": "https://www.ebay.com.au/", "title": "eBay", "body": "G'day CardScanR!", "visibility": "hidden", "challengeUi": {}, "field": True, "submit": True, "method": "get", "form": "https://www.ebay.com.au/sch/i.html"}
+    if case == "signed_out": page["body"] = "Sign in"
+    if case == "wrong_origin": page["url"] = "https://example.invalid/"
+    if case == "query": page["url"] += "?other=1"
+    if case == "missing_form": page["submit"] = False
+    monkeypatch.setattr(recovery, "_verify_browser", lambda *_: None)
+    monkeypatch.setattr(nav, "_read", lambda *_: ("fixture", page))
+    if case == "challenge":
+        def blocked(*_): raise RuntimeError("CHALLENGE_REQUIRED")
+        monkeypatch.setattr(nav, "_check_page", blocked)
+    if case == "normal": recovery._assert_reviewed_browser(browser, None)
+    else:
+        with pytest.raises(RuntimeError): recovery._assert_reviewed_browser(browser, None)
