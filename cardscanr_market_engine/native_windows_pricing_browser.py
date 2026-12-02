@@ -81,7 +81,7 @@ def _argv(command_line: str) -> list[str]:
         ctypes.windll.kernel32.LocalFree(ctypes.cast(argv, ctypes.c_void_p))
 
 
-def _inventory() -> dict:
+def _powershell_inventory() -> dict:
     powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     result = subprocess.run(
         [str(powershell), "-NoProfile", "-NonInteractive", "-Command", _INVENTORY],
@@ -96,6 +96,58 @@ def _inventory() -> dict:
     for process in inventory["processes"]:
         process["argv"] = _argv(process.get("commandLine"))
     return inventory
+
+
+def _process_session(pid: int) -> int:
+    session = ctypes.c_ulong()
+    if not ctypes.windll.kernel32.ProcessIdToSessionId(pid, ctypes.byref(session)):
+        raise RuntimeError("Native pricing listener session unavailable")
+    return session.value
+
+
+def _native_inventory(psutil) -> dict:
+    """Fresh OS TCP inventory, both address families, and full process identity.
+
+    Never cache ownership or trust CDP to identify its own listener. Fail closed
+    on inaccessible or unstable process evidence; no fallback on ambiguity.
+    """
+    def snapshot():
+        rows = []
+        for conn in psutil.net_connections(kind="tcp"):
+            if conn.status != psutil.CONN_LISTEN or conn.laddr.port != PORT:
+                continue
+            if type(conn.pid) is not int or conn.pid <= 0:
+                raise RuntimeError("Native pricing listener PID unavailable")
+            rows.append({"address": conn.laddr.ip, "port": conn.laddr.port, "pid": conn.pid})
+        return sorted(rows, key=lambda row: (row["address"], row["port"], row["pid"]))
+
+    listeners = snapshot()
+    processes = []
+    creation_times = {}
+    for pid in sorted({row["pid"] for row in listeners}):
+        process = psutil.Process(pid)
+        created = process.create_time()
+        with process.oneshot():
+            row = {"pid": pid, "session": _process_session(pid),
+                   "executable": process.exe(), "argv": process.cmdline()}
+        if not process.is_running() or psutil.Process(pid).create_time() != created:
+            raise RuntimeError("Native pricing listener process changed")
+        processes.append(row)
+        creation_times[pid] = created
+    if snapshot() != listeners or any(psutil.Process(pid).create_time() != created
+                                      for pid, created in creation_times.items()):
+        raise RuntimeError("Native pricing listener inventory changed")
+    return {"listeners": listeners, "processes": processes}
+
+
+def _inventory() -> dict:
+    try:
+        import psutil
+    except ImportError:
+        # Older installations without this optional local dependency retain the
+        # original complete OS inventory. Never use fallback on a failed check.
+        return _powershell_inventory()
+    return _native_inventory(psutil)
 
 
 def listener_owner(*, port: int = PORT) -> int | None:
