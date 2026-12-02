@@ -103,9 +103,41 @@ def _origin(url: str) -> bool:
     return f"{parts.scheme}://{parts.netloc}" == _ORIGIN
 
 
+def _select_browser_window(windows: list[dict]) -> int:
+    """Allow only a single main window and its noninteractive status bubble.
+
+    Chromium may expose its link-hover status bubble as a visible owned
+    Chrome_WidgetWin_1. Never treat another independent browser window,
+    a dialog, or an ambiguous owned popup as the verified pricing window.
+    """
+    main = [w for w in windows if not w["owner"] and w["style"] & 0x00C00000 == 0x00C00000
+            and not w["style"] & 0x80000000]
+    if len(main) != 1:
+        raise RuntimeError("NATIVE_PRICING_WINDOW_UNVERIFIED")
+    window = main[0]
+    for w in windows:
+        if w is window:
+            continue
+        left, top, right, bottom = w["rect"]
+        ml, mt, mr, mb = window["rect"]
+        # Observed Chrome status bubble: empty title, directly owned,
+        # WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, narrow bottom strip.
+        if not (w["owner"] == window["hwnd"] and w["titleEmpty"]
+                and w["style"] & 0x80000000 and not w["style"] & 0x00C00000
+                and w["exstyle"] & 0x08000080 == 0x08000080
+                and 0 < bottom - top <= 64 and 0 < right - left <= mr - ml
+                and ml <= left < right <= mr and mt <= top < bottom <= mb
+                and mb - bottom <= 64):
+            raise RuntimeError("NATIVE_PRICING_WINDOW_UNVERIFIED")
+    return window["hwnd"]
+
+
 def _window(pid: int) -> int:
     user32 = ctypes.windll.user32
     windows = []
+    # HWND returns must not be truncated on 64-bit Windows.
+    user32.GetWindow.restype = wintypes.HWND
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def collect(hwnd, _):
@@ -115,12 +147,19 @@ def _window(pid: int) -> int:
             name = ctypes.create_unicode_buffer(64)
             user32.GetClassNameW(hwnd, name, 64)
             if name.value == "Chrome_WidgetWin_1":
-                windows.append(hwnd)
+                rect = wintypes.RECT()
+                if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                    return False
+                windows.append({"hwnd": hwnd, "owner": user32.GetWindow(hwnd, 4) or 0,
+                    "titleEmpty": user32.GetWindowTextLengthW(hwnd) == 0,
+                    "style": user32.GetWindowLongW(hwnd, -16) & 0xffffffff,
+                    "exstyle": user32.GetWindowLongW(hwnd, -20) & 0xffffffff,
+                    "rect": (rect.left, rect.top, rect.right, rect.bottom)})
         return True
 
-    if not user32.EnumWindows(collect, 0) or len(windows) != 1:
-        raise RuntimeError("Expected one visible dedicated Chrome window")
-    return windows[0]
+    if not user32.EnumWindows(collect, 0):
+        raise RuntimeError("NATIVE_PRICING_WINDOW_UNVERIFIED")
+    return _select_browser_window(windows)
 
 
 def _page_socket(target_id: str | None = None) -> tuple[str, str]:
