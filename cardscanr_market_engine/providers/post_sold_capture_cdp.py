@@ -313,6 +313,7 @@ class DirectCdpSession:
                 )
         self._ws.settimeout(self._timeout)
         self._next_id = 1
+        self.event_handler = None
 
     def close(self) -> None:
         try:
@@ -338,6 +339,8 @@ class DirectCdpSession:
                 if "error" in data:
                     raise RuntimeError(f"cdp_error:{method}:{data['error']}")
                 return data.get("result")
+            if self.event_handler is not None and isinstance(data.get("method"), str):
+                self.event_handler(data["method"], data.get("params") or {})
 
     def evaluate(self, expression: str, *, timeout: float | None = None, await_promise: bool = False) -> Any:
         result = self.call(

@@ -326,6 +326,7 @@ def navigate_query_to_sold(
     state: dict = {}
     search["stage"] = "initial"
     submitted = sold_click = False
+    trace = None
 
     def result(error=None, *, success=False, sold_dates=0):
         return DesktopNavResult(
@@ -401,6 +402,17 @@ def navigate_query_to_sold(
             if not ordinary_results(state) or not state.get("sold"):
                 raise RuntimeError("SOLD_CONTROL_CHANGED")
             search["stage"] = "sold_click"
+            # Arm passive diagnostics only for the explicitly reviewed recovery.
+            # No additional submission or browser navigation is introduced.
+            if verify_recovery_browser(target):
+                from .native_sold_trace import NativeSoldTrace
+                _, trace_socket = _page_socket(target)
+                trace = NativeSoldTrace(DirectCdpSession(trace_socket, timeout=4, suppress_origin=True), state["url"])
+                try:
+                    trace.arm()
+                except Exception:
+                    trace.data["traceIncomplete"] = True
+                    raise RuntimeError("SOLD_TRACE_ARM_FAILED") from None
             _activate_control(target, state, "sold")
             sold_click = True
 
@@ -408,11 +420,12 @@ def navigate_query_to_sold(
             # existing independent verifier to pass within the same bounded wait.
             search["stage"] = "sold_result_verification"
             def sold_results_ready(s):
-                return (ordinary_results(s)
-                        and "1" in parse_qs(urlsplit(s["url"]).query).get("LH_Sold", [])
-                        and verify_sold_result_state(
-                            url=s["url"], title=s["title"], body_text=s["body"],
-                        )["SOLD_STATE_VERIFIED"])
+                verified = (ordinary_results(s)
+                            and "1" in parse_qs(urlsplit(s["url"]).query).get("LH_Sold", [])
+                            and verify_sold_result_state(url=s["url"], title=s["title"], body_text=s["body"])["SOLD_STATE_VERIFIED"])
+                if trace is not None:
+                    trace.observe(s, verified)
+                return verified
 
             state = _wait(target, sold_results_ready)
             diagnostics["sold"] = {"body": state["body"]}
@@ -427,3 +440,6 @@ def navigate_query_to_sold(
         error = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
         search["resultCode"] = error
         return result(error)
+    finally:
+        if trace is not None:
+            search["soldTrace"] = trace.finish()
