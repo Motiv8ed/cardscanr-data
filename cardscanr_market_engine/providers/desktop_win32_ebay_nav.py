@@ -175,7 +175,14 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
                 if (!['visible', 'hidden'].includes(document.visibilityState)) return 'unknown_visibility';
                 const control = controls[args.control];
                 if (!control || (args.control === 'submit' && field.value !== args.query)) return false;
-                control.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
+                if (!args.verifyOnly) control.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
+                const targetPoint = e => {
+                    if (!args.verifyOnly) return point(e);
+                    if (!e || !visible(e) || !Array.isArray(args.expectedPoint)) return null;
+                    const [x, y] = args.expectedPoint, r = e.getBoundingClientRect();
+                    return x >= r.left && x < r.right && y >= r.top && y < r.bottom
+                        && e.contains(document.elementFromPoint(x, y)) ? args.expectedPoint : null;
+                };
                 if (!point(control)) return false;
                 if (args.control === 'field') {
                     field.focus({preventScroll: true});
@@ -203,16 +210,16 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
                         if (inputs.length !== 1 || inputs[0].disabled || inputs[0].checked
                             || inputs[0].getAttribute('aria-disabled') === 'true') return false;
                         const input = inputs[0];
-                        if (visible(input)) return point(input);
+                        if (visible(input)) return targetPoint(input);
                         // eBay's rendered checkbox icon is the visible control;
                         // the native input may be display:none. Never click it.
                         const wrapper = input.parentElement;
                         const icon = input.nextElementSibling;
                         if (!wrapper?.matches('span.checkbox') || !icon?.matches('span.checkbox__icon')
                             || !control.contains(wrapper) || !visible(icon)) return false;
-                        return point(icon);
+                        return targetPoint(icon);
                     }
-                    return point(control);
+                    return targetPoint(control);
                 }
                 control.click();
                 return true;
@@ -233,19 +240,19 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
             # Recheck the work gate and browser immediately before dispatch.
             _require_gate("AU")
             verify_recovery_browser(target)
-            confirmed = session.evaluate_function(activation_js, args, timeout=4)
-            if confirmed == "unknown_visibility":
-                raise RuntimeError("NATIVE_PRICING_TAB_STATE_UNKNOWN")
-            if confirmed == "challenge":
-                raise RuntimeError("CHALLENGE_REQUIRED")
-            if confirmed != activated:
-                raise RuntimeError("Rendered pricing control changed or is obscured")
-            from .native_browser_input import click_once
+            from .native_browser_input import click_once, input_step
+            read_only_args = {**args, "verifyOnly": True, "expectedPoint": activated}
             def confirm_before_press():
                 _require_gate("AU")
                 verify_recovery_browser(target)
-                if session.evaluate_function(activation_js, args, timeout=4) != activated:
-                    raise RuntimeError("Rendered pricing control changed or is obscured")
+                confirmed = input_step("RECHECK", lambda: session.evaluate_function(activation_js, read_only_args, timeout=4))
+                if confirmed == "unknown_visibility":
+                    raise RuntimeError("NATIVE_PRICING_TAB_STATE_UNKNOWN")
+                if confirmed == "challenge":
+                    raise RuntimeError("CHALLENGE_REQUIRED")
+                if confirmed != activated:
+                    raise RuntimeError("SOLD_POINT_RECHECK_FAILED")
+            confirm_before_press()
             click_once(session, activated, confirm_before_press=confirm_before_press, trace=trace)
             return
         if activated is not True:

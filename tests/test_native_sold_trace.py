@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from unittest.mock import Mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from threading import Event, Thread
 
 import pytest
 from cardscanr_market_engine.providers.native_sold_trace import NativeSoldTrace, BINDING, safe_trace
@@ -35,7 +35,7 @@ def test_trace_distinguishes_click_redirect_and_sold_commit_without_private_cont
 
 
 @pytest.mark.parametrize("mode", ["normal", "prevented", "off_target"])
-def test_real_cdp_passive_click_and_document_trace(mode):
+def test_real_cdp_passive_click_and_document_trace(mode, monkeypatch):
     if os.name != "nt": pytest.skip("Windows native background fixture")
     prevented = mode == "prevented"
     off_target = mode == "off_target"
@@ -47,7 +47,7 @@ def test_real_cdp_passive_click_and_document_trace(mode):
         def do_GET(self):
             self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers()
             script = "<script>document.querySelector('a').addEventListener('click',e=>e.preventDefault())</script>" if prevented else ""
-            self.wfile.write(("<a class='su-selection-group__link' href='/sch/i.html?_nkw=Golduck&LH_Sold=1' style='display:block;width:160px;height:40px'>Sold items</a>"+script).encode())
+            self.wfile.write(("<div style='height:2200px'></div><a class='su-selection-group__link' href='/sch/i.html?_nkw=Golduck&LH_Sold=1' style='display:flex;width:160px;height:18px'><span class='checkbox'><input type='checkbox' style='display:none'><span class='checkbox__icon' style='display:block;width:18px;height:18px;background:#777'></span></span>Sold items</a><div style='height:1200px'></div>"+script).encode())
     server=ThreadingHTTPServer(('127.0.0.1',0),Handler); Thread(target=server.serve_forever,daemon=True).start()
     url=f'http://127.0.0.1:{server.server_port}/sch/i.html?_nkw=Golduck'
     proc=browser=page=trace=None
@@ -68,25 +68,41 @@ def test_real_cdp_passive_click_and_document_trace(mode):
                     if page.evaluate('!!document.querySelector("a")'): break
                     time.sleep(.1)
                 trace=NativeSoldTrace(DirectCdpSession(f'ws://127.0.0.1:{port}/devtools/page/{target}',suppress_origin=True),url); trace.arm()
-                point=page.evaluate('(()=>{const r=document.querySelector("a").getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()')
-                if off_target: point = [300, 100]
-                # Match native production: short-lived input connection, separate observer.
+                # Monitor the disposable browser itself, not unrelated app switches.
                 from ctypes import wintypes
                 u=ctypes.windll.user32
+                def foreground_pid():
+                    pid=wintypes.DWORD();u.GetWindowThreadProcessId(u.GetForegroundWindow(),ctypes.byref(pid));return pid.value
                 time.sleep(.5)
-                fg=u.GetForegroundWindow(); before=wintypes.POINT(); u.GetCursorPos(ctypes.byref(before))
-                foreground_pid=wintypes.DWORD();u.GetWindowThreadProcessId(fg,ctypes.byref(foreground_pid))
-                assert foreground_pid.value!=proc.pid, 'Fixture must begin behind another window'
-                sender = DirectCdpSession(f'ws://127.0.0.1:{port}/devtools/page/{target}',suppress_origin=True)
+                assert foreground_pid()!=proc.pid, 'Fixture must begin behind another window'
+                before=wintypes.POINT();u.GetCursorPos(ctypes.byref(before))
+                stop=Event();raised=Event()
+                def monitor():
+                    while not stop.is_set():
+                        if foreground_pid()==proc.pid:raised.set()
+                        stop.wait(.025)
+                watcher=Thread(target=monitor,daemon=True);watcher.start()
+                socket=f'ws://127.0.0.1:{port}/devtools/page/{target}'
                 try:
-                    from cardscanr_market_engine.providers.native_browser_input import click_once
-                    click_once(sender, point, confirm_before_press=lambda: None, trace=trace)
-                finally: sender.close()
-                for _ in range(15):
-                    time.sleep(.1);trace.drain()
+                    if off_target:
+                        from cardscanr_market_engine.providers.native_browser_input import click_once
+                        sender=DirectCdpSession(socket,suppress_origin=True)
+                        try:click_once(sender,[300,100],confirm_before_press=lambda:None,trace=trace)
+                        finally:sender.close()
+                    else:
+                        # Only the disposable loopback fixture uses these stubs.
+                        from cardscanr_market_engine.providers import desktop_win32_ebay_nav as nav
+                        assert url.startswith('http://127.0.0.1:') and page.evaluate('location.href')==url
+                        monkeypatch.setattr(nav,'_page_socket',lambda requested: (target,socket) if requested==target else pytest.fail('Unexpected fixture target'))
+                        monkeypatch.setattr(nav,'_require_gate',lambda market: None if market=='AU' else pytest.fail('Unexpected market'))
+                        nav._activate_control(target,{'url':url},'sold',trace=trace)
+                    for _ in range(15):
+                        time.sleep(.1);trace.drain()
+                finally:
+                    stop.set();watcher.join(1)
                 after=wintypes.POINT();u.GetCursorPos(ctypes.byref(after))
-                assert u.GetForegroundWindow()==fg, 'Browser input raised the pricing window'
-                assert (before.x,before.y)==(after.x,after.y), 'Cursor moved during acceptance test'
+                assert not raised.is_set() and foreground_pid()!=proc.pid, 'Fixture browser gained foreground focus'
+                assert (before.x,before.y)==(after.x,after.y), 'Cursor changed during acceptance test; rerun when idle'
                 data=trace.finish();trace=None
                 assert data['traceReady'] and not data['traceIncomplete']
                 assert data['pressAcknowledged']==1 and data['releaseAcknowledged']==1
