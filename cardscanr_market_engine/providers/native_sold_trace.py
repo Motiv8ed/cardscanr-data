@@ -3,8 +3,9 @@ No navigation, retry, request interception, raw URLs, page text or headers retai
 """
 from urllib.parse import urlsplit, parse_qs
 
-COUNTERS = ("pointerDown", "pointerUp", "trustedClick", "clickBubble", "clickPrevented", "documentRequests", "soldRequests", "redirects", "documentResponses", "documentCommits", "soldCommits", "failedDocuments", "soldObserved", "verifiedObserved", "polls")
+COUNTERS = ("pointerDown", "pointerUp", "trustedClick", "clickBubble", "clickPrevented", "anyPointerDown", "anyPointerUp", "anyTrustedClick", "offTargetPointerDown", "offTargetPointerUp", "offTargetClick", "pressAcknowledged", "releaseAcknowledged", "documentRequests", "soldRequests", "redirects", "documentResponses", "documentCommits", "soldCommits", "failedDocuments", "soldObserved", "verifiedObserved", "polls")
 FLAGS = ("traceReady", "traceIncomplete", "http403", "http429", "http5xx")
+EVENT_COUNTERS = frozenset(COUNTERS[:11])
 BINDING = "cardscanrNativeSoldTrace"
 WORLD = "cardscanr-native-sold-observer"
 EVENT_SCRIPT = r"""(() => {
@@ -12,11 +13,15 @@ EVENT_SCRIPT = r"""(() => {
     const controller = new AbortController();
     globalThis.cardscanrNativeSoldTraceCleanup = () => controller.abort();
     const emit = name => { try { globalThis.cardscanrNativeSoldTrace(name); } catch (_) {} };
-    const matches = e => e.isTrusted && !!e.target?.closest?.('a.su-selection-group__link, a[href*="LH_Sold=1"]');
-    for (const [type, name] of [['pointerdown','pointerDown'],['pointerup','pointerUp'],['click','trustedClick']]) {
+    const matches = e => e.isTrusted && !!e.target?.closest?.('a[href*="LH_Sold=1"]');
+    for (const [type, name, any, miss] of [
+        ['pointerdown','pointerDown','anyPointerDown','offTargetPointerDown'],
+        ['pointerup','pointerUp','anyPointerUp','offTargetPointerUp'],
+        ['click','trustedClick','anyTrustedClick','offTargetClick']]) {
         window.addEventListener(type, e => {
-            if (!matches(e)) return;
-            emit(name);
+            if (!e.isTrusted) return;
+            emit(any);
+            emit(matches(e) ? name : miss);
         }, {capture:true, passive:true, signal:controller.signal});
     }
     window.addEventListener('click', e => {
@@ -56,7 +61,7 @@ class NativeSoldTrace:
     def event(self, method, p):
         try:
             if method == 'Runtime.bindingCalled' and p.get('name') == BINDING and p.get('executionContextId') == self.context:
-                if p.get('payload') in COUNTERS[:5]: self.bump(p['payload'])
+                if p.get('payload') in EVENT_COUNTERS: self.bump(p['payload'])
             elif method == 'Network.requestWillBeSent' and p.get('type') == 'Document' and p.get('frameId') == self.frame:
                 self.bump('documentRequests')
                 if self.sold(p.get('request', {}).get('url', '')): self.bump('soldRequests')

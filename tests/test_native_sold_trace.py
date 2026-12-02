@@ -32,8 +32,10 @@ def test_trace_distinguishes_click_redirect_and_sold_commit_without_private_cont
     assert safe_trace({"trustedClick": 99999, "pointerDown": True, "body": "PRIVATE"}) == {"trustedClick": 1000}
 
 
-@pytest.mark.parametrize("prevented", [False, True])
-def test_real_cdp_passive_click_and_document_trace(prevented):
+@pytest.mark.parametrize("mode", ["normal", "prevented", "off_target"])
+def test_real_cdp_passive_click_and_document_trace(mode):
+    prevented = mode == "prevented"
+    off_target = mode == "off_target"
     from cardscanr_market_engine.native_windows_pricing_browser import _executable
     try: chrome = _executable()
     except RuntimeError: pytest.skip("installed Chrome required")
@@ -64,15 +66,25 @@ def test_real_cdp_passive_click_and_document_trace(prevented):
                     time.sleep(.1)
                 trace=NativeSoldTrace(DirectCdpSession(f'ws://127.0.0.1:{port}/devtools/page/{target}',suppress_origin=True),url); trace.arm()
                 point=page.evaluate('(()=>{const r=document.querySelector("a").getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()')
-                for kind,buttons in [('mousePressed',1),('mouseReleased',0)]:
-                    page.call('Input.dispatchMouseEvent',{'type':kind,'x':point[0],'y':point[1],'button':'left','buttons':buttons,'clickCount':1})
+                if off_target: point = [300, 100]
+                # Match native production: short-lived input connection, separate observer.
+                sender = DirectCdpSession(f'ws://127.0.0.1:{port}/devtools/page/{target}',suppress_origin=True)
+                try:
+                    for kind,buttons in [('mousePressed',1),('mouseReleased',0)]:
+                        sender.call('Input.dispatchMouseEvent',{'type':kind,'x':point[0],'y':point[1],'button':'left','buttons':buttons,'clickCount':1})
+                        trace.bump('pressAcknowledged' if buttons else 'releaseAcknowledged')
+                finally: sender.close()
                 for _ in range(15):
                     time.sleep(.1);trace.drain()
                 data=trace.finish();trace=None
-                assert data['traceReady'] and not data['traceIncomplete'] and data['trustedClick']==1
-                assert data['pointerDown']==1 and data['pointerUp']==1
-                assert bool(data['documentRequests']) is not prevented
-                assert data['clickBubble']==1 and bool(data['clickPrevented']) is prevented
+                assert data['traceReady'] and not data['traceIncomplete']
+                assert data['pressAcknowledged']==1 and data['releaseAcknowledged']==1
+                assert data['anyPointerDown']==1 and data['anyPointerUp']==1 and data['anyTrustedClick']==1
+                assert data['trustedClick']==int(not off_target)
+                assert data['pointerDown']==int(not off_target) and data['pointerUp']==int(not off_target)
+                assert data['offTargetClick']==int(off_target)
+                assert bool(data['documentRequests']) == (not prevented and not off_target)
+                assert data['clickBubble']==int(not off_target) and bool(data['clickPrevented']) is prevented
             finally:
                 if trace: trace.finish()
                 if page: page.close()
