@@ -28,6 +28,7 @@ REVIEW_OUTCOMES = {
     "manual_challenge_cleared_probe_required",
     "probe_finalize_timeout_safe",
     "cooldown_expired_probe_required",
+    "local_runtime_recovery_probe_required",
 }
 
 
@@ -230,12 +231,22 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
     reviewed = _reviewed_state()
     if review.get("stateSha256") != reviewed:
         raise RuntimeError("OWNER_REVIEW_STATE_CHANGED")
-    incident = get_incident(incident_id) or {}
-    if (incident.get("market") != "AU" or incident.get("incidentType") != "CHALLENGE"
-            or incident.get("status") not in {"resolved", "invalidated"}):
-        raise RuntimeError("REVIEWED_INCIDENT_NOT_RECONCILED")
+    from .native_local_fault_hold import hold_digest, archive_verified_hold
+    local_hold_path = ROOT / "reports/runtime/native_pricing_local_fault_hold.json"
+    local_digest = hold_digest(local_hold_path)
+    if review.get("localHoldSha256") != local_digest:
+        raise RuntimeError("OWNER_REVIEW_LOCAL_HOLD_CHANGED")
     gate = evaluate_ebay_browser_work_gate(market="AU", for_probe=True)
     availability = gate.availability or {}
+    # Local-only faults are not challenge incidents. The explicit receipt binds
+    # the existing hold; it cannot authorize a challenge/cooldown bypass.
+    local_only = (availability.get("lastOutcome") == "local_runtime_recovery_probe_required"
+                  and local_digest is not None and incident_id == "local-runtime-hold")
+    if not local_only:
+        incident = get_incident(incident_id) or {}
+        if (incident.get("market") != "AU" or incident.get("incidentType") != "CHALLENGE"
+                or incident.get("status") not in {"resolved", "invalidated"}):
+            raise RuntimeError("REVIEWED_INCIDENT_NOT_RECONCILED")
     if (not gate.allowed or gate.availability_state != "PROBE_REQUIRED" or gate.probe_in_flight
             or availability.get("lastOutcome") not in REVIEW_OUTCOMES):
         raise RuntimeError("RECOVERY_GATE_NOT_OPEN")
@@ -243,7 +254,7 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
     if not isinstance(browser, dict) or set(browser) != {"pid", "sessionId", "targetId", "browserId"}:
         raise RuntimeError("OWNER_REVIEW_BROWSER_IDENTITY_REQUIRED")
     _assert_reviewed_browser(browser, expires)
-    if _reviewed_state() != reviewed:
+    if _reviewed_state() != reviewed or hold_digest(local_hold_path) != local_digest:
         raise RuntimeError("OWNER_REVIEW_STATE_CHANGED")
 
     # Claim one immutable receipt for this reviewed state before changing the gate.
@@ -314,4 +325,13 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
                 except RuntimeError:
                     status = "PROBE_OWNERSHIP_LOST"
         write(status, failure_details)
+    if status == "PROBE_HEALTHY_STREAK_PENDING" and local_digest is not None:
+        # No worker or task may race the hold release. Keep the hold if any
+        # marketplace restriction appeared after the successful capture.
+        _assert_windows_runtime_idle()
+        if not evaluate_ebay_browser_work_gate(market="AU").allowed:
+            raise RuntimeError("LOCAL_HOLD_RECOVERY_GATE_CHANGED")
+        _verify_browser(browser, expires)
+        archive_verified_hold(local_hold_path, expected_digest=local_digest, attempt_id=attempt_id)
+        failure_details["localHoldArchived"] = True
     return {"status": status, "attemptId": attempt_id, **failure_details}

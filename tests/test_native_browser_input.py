@@ -58,3 +58,16 @@ def test_activation_rechecks_without_scrolling_and_stops_on_change(monkeypatch,l
     assert "verifyOnly" not in checks[0]
     assert all(c["verifyOnly"] and c["expectedPoint"]==[12,34] for c in checks[1:])
     assert [c.args[1]["type"] for c in session.call.call_args_list]==(["mouseMoved"] if expected else ["mouseMoved","mousePressed","mouseReleased"])
+
+
+def test_delayed_ack_has_bounded_wait_and_never_replays(monkeypatch):
+    from cardscanr_market_engine.providers import native_browser_input as mod
+    monkeypatch.setattr(mod.time,"sleep",lambda _:None)
+    session=Mock();sent=[]
+    def call(command,params,*,timeout):
+        sent.append(params["type"])
+        # Simulated Chrome response latency beyond old four-second deadline.
+        assert 7 < timeout <= 12
+    session.call.side_effect=call
+    click_once(session,[12,34],confirm_before_press=lambda:None)
+    assert sent==["mouseMoved","mousePressed","mouseReleased"]

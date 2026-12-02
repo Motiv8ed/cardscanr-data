@@ -357,3 +357,37 @@ def test_fresh_homepage_requires_normal_signed_in_search_form(monkeypatch, case)
     if case == "normal": recovery._assert_reviewed_browser(browser, None)
     else:
         with pytest.raises(RuntimeError): recovery._assert_reviewed_browser(browser, None)
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_reviewed_local_hold_only_archived_after_verified_probe(reviewed_state,tmp_path,monkeypatch,success):
+    from types import SimpleNamespace
+    from cardscanr_market_engine.native_local_fault_hold import persist_hold, hold_digest
+    from cardscanr_market_engine.ebay_availability import request_native_local_recovery_probe
+    from cardscanr_market_engine.live_navigation_attempt import emit_search_submission_started
+    from cardscanr_market_engine.providers import desktop_win32_ebay_nav as nav
+    from cardscanr_market_engine.providers.errors import ProviderError
+    path, review = reviewed_state
+    monkeypatch.setattr(recovery,"ROOT",tmp_path)
+    hold=tmp_path/"reports/runtime/native_pricing_local_fault_hold.json"
+    persist_hold(hold,"SOLD_INPUT_MOVE_TIMEOUT")
+    save_availability(EbayAvailabilitySnapshot(state="HEALTHY",market="AU"),force=True)
+    request_native_local_recovery_probe()
+    review.update(incidentId="local-runtime-hold",localHoldSha256=hold_digest(hold),
+        browserIdentity={"pid":1,"sessionId":1,"targetId":"page","browserId":"browser"},stateSha256=recovery._reviewed_state())
+    path.write_text(json.dumps(review),encoding="utf-8")
+    monkeypatch.setattr(recovery,"_assert_reviewed_browser",lambda *_:None)
+    monkeypatch.setattr(recovery,"_verify_browser",lambda *_:None)
+    monkeypatch.setattr(nav,"recovery_browser_scope",lambda *_:nullcontext())
+    def fetch(key,aid):
+        if not success:
+            raise ProviderError("fixture timeout",diagnostics={"desktopNav":{"search":{"stage":"sold_click","resultCode":"SOLD_INPUT_MOVE_TIMEOUT"}}})
+        emit_search_submission_started(attempt_id=aid,price_key_id=key,query="fixture",market="AU")
+        return SimpleNamespace(raw_metadata={"postSoldCapturePhase":"POST_SOLD_CAPTURE_READY","currentJobCapture":{"attemptId":aid,"priceKeyId":key}})
+    monkeypatch.setattr(recovery,"_fetch",fetch)
+    result=recovery.run_native_recovery(path,recovery.APPROVAL)
+    assert bool(result.get("localHoldArchived"))==success
+    assert hold.exists()!=success
+    assert load_availability(market="AU").state==("HEALTHY" if success else "PROBE_REQUIRED")
+    if success:
+        assert len(list(hold.parent.glob("*.recovered-*.json")))==1

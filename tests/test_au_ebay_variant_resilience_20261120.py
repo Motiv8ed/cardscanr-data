@@ -560,10 +560,13 @@ class WiringCapLedgerTests(unittest.TestCase):
             provider = EbayBrowserSoldCompsProvider(config=EbayBrowserProviderConfig.from_env())
             provider.bind_live_submission_budget(budget, first_slot_pre_reserved=True)
 
-            blocked = provider._reserve_live_navigation_slot(market_country="AU")
-            self.assertIsNone(blocked)
-            provider._live_ebay_navigation_count = 1
-            blocked_second = provider._reserve_live_navigation_slot(market_country="AU")
+            budget.persist(ledger)
+            with (mock.patch("cardscanr_market_engine.continuous_safety.utc_now", return_value=NOW),
+                  mock.patch("cardscanr_market_engine.continuous_safety.BUDGET_LEDGER_PATH", ledger)):
+                blocked = provider._reserve_live_navigation_slot(market_country="AU")
+                self.assertIsNone(blocked)
+                provider._live_ebay_navigation_count = 1
+                blocked_second = provider._reserve_live_navigation_slot(market_country="AU")
             self.assertEqual(blocked_second, "HOURLY_SUBMISSION_CEILING")
             budget.reload(ledger)
             self.assertEqual(len(budget.submission_events), 2)
@@ -655,3 +658,13 @@ class WiringVariantStopUsesCleanIncludedTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+def test_native_sparse_capture_does_not_reuse_consumed_attempt():
+    provider=EbayBrowserSoldCompsProvider(config=EbayBrowserProviderConfig.from_env())
+    request=_au_request()
+    with (mock.patch.dict("os.environ", {"EBAY_BROWSER_NAV_MODE":"desktop_win32","EBAY_BROWSER_MAX_QUERY_ATTEMPTS":"5"}),
+          mock.patch.object(provider,"_wait_for_request_slot"),
+          mock.patch.object(provider,"_fetch_with_playwright",side_effect=lambda **kw:_healthy_provider_result(query_text=kw["search_query"].query_text,clean_included=1)) as fetch):
+        result=provider._fetch_comps_serial(request)
+    assert fetch.call_count==1
+    assert result.raw_metadata["queryAttemptLimit"]==1
