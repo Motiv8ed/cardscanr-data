@@ -195,6 +195,8 @@ def _safe_navigation_failure(exc: ProviderError) -> dict:
         "SOLD_STATE_NOT_VERIFIED", "MARKETPLACE_WORK_GATE_BLOCKED", "SOLD_TRACE_ARM_FAILED",
         "CHALLENGE_REQUIRED", "EBAY_AUTH_REQUIRED",
         "TEMPORARY_EBAY_SERVER_FAILURE", "UNEXPECTED_PRICING_ORIGIN", "SOLD_POINT_RECHECK_FAILED",
+        "NATIVE_PRICING_WINDOW_UNVERIFIED", "REVIEWED_BROWSER_IDENTITY_CHANGED", "OWNER_REVIEW_EXPIRED",
+        "Expected one unchanged dedicated Chrome target",
     } | {f"SOLD_INPUT_{stage}_{reason}" for stage in ("MOVE", "PRESS", "RELEASE", "RECHECK")
          for reason in ("TIMEOUT", "DISCONNECTED", "ERROR")}:
         result["navigationCode"] = code
