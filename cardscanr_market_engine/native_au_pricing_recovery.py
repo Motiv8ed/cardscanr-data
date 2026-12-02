@@ -194,8 +194,9 @@ def _safe_navigation_failure(exc: ProviderError) -> dict:
         "Rendered pricing control changed or is obscured",
         "SOLD_STATE_NOT_VERIFIED", "MARKETPLACE_WORK_GATE_BLOCKED", "SOLD_TRACE_ARM_FAILED",
         "CHALLENGE_REQUIRED", "EBAY_AUTH_REQUIRED",
-        "TEMPORARY_EBAY_SERVER_FAILURE", "UNEXPECTED_PRICING_ORIGIN",
-    }:
+        "TEMPORARY_EBAY_SERVER_FAILURE", "UNEXPECTED_PRICING_ORIGIN", "SOLD_POINT_RECHECK_FAILED",
+    } | {f"SOLD_INPUT_{stage}_{reason}" for stage in ("MOVE", "PRESS", "RELEASE", "RECHECK")
+         for reason in ("TIMEOUT", "DISCONNECTED", "ERROR")}:
         result["navigationCode"] = code
     from .providers.native_sold_trace import safe_trace
     trace = safe_trace(search.get("soldTrace"))

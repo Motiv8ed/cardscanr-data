@@ -7,20 +7,33 @@ Never replay a press or release on timeout.
 from __future__ import annotations
 
 import time
+from websocket import WebSocketTimeoutException, WebSocketConnectionClosedException
+
+
+def input_step(stage, action):
+    """Preserve a bounded local failure reason, never raw CDP data."""
+    try:
+        return action()
+    except (TimeoutError, WebSocketTimeoutException):
+        raise RuntimeError(f"SOLD_INPUT_{stage}_TIMEOUT") from None
+    except WebSocketConnectionClosedException:
+        raise RuntimeError(f"SOLD_INPUT_{stage}_DISCONNECTED") from None
+    except RuntimeError:
+        raise RuntimeError(f"SOLD_INPUT_{stage}_ERROR") from None
 
 
 def click_once(session, point, *, confirm_before_press, trace=None):
     x, y = point
-    session.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, timeout=4)
+    input_step("MOVE", lambda: session.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, timeout=4))
     time.sleep(0.03)
     confirm_before_press()
-    session.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y,
-                 "button": "left", "buttons": 1, "clickCount": 1}, timeout=4)
+    input_step("PRESS", lambda: session.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y,
+                 "button": "left", "buttons": 1, "clickCount": 1}, timeout=4))
     if trace is not None:
         trace.bump("pressAcknowledged")
     time.sleep(0.06)
-    session.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y,
-                 "button": "left", "buttons": 0, "clickCount": 1}, timeout=4)
+    input_step("RELEASE", lambda: session.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y,
+                 "button": "left", "buttons": 0, "clickCount": 1}, timeout=4))
     if trace is not None:
         trace.bump("releaseAcknowledged")
     time.sleep(0.03)

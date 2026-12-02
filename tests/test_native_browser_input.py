@@ -19,12 +19,42 @@ def test_changed_control_stops_before_press():
     assert session.call.call_count==1
 
 
-@pytest.mark.parametrize("fail_at",["mousePressed","mouseReleased"])
-def test_timeout_never_replays(fail_at):
+@pytest.mark.parametrize("fail_at,stage",[("mouseMoved","MOVE"),("mousePressed","PRESS"),("mouseReleased","RELEASE")])
+def test_timeout_never_replays(fail_at,stage):
     session=Mock(); kinds=[]
     def call(command,params,**kw):
         kinds.append(params["type"])
         if kinds[-1]==fail_at:raise TimeoutError()
     session.call.side_effect=call
-    with pytest.raises(TimeoutError):click_once(session,[12,34],confirm_before_press=lambda:None)
+    with pytest.raises(RuntimeError,match=f"SOLD_INPUT_{stage}_TIMEOUT"):click_once(session,[12,34],confirm_before_press=lambda:None)
     assert kinds.count(fail_at)==1 and kinds[-1]==fail_at
+
+
+@pytest.mark.parametrize("reason",["TIMEOUT","DISCONNECTED","ERROR"])
+@pytest.mark.parametrize("stage",["MOVE","PRESS","RELEASE","RECHECK"])
+def test_bounded_input_diagnostics(stage,reason):
+    from websocket import WebSocketTimeoutException, WebSocketConnectionClosedException
+    from cardscanr_market_engine.providers.native_browser_input import input_step
+    from cardscanr_market_engine.native_au_pricing_recovery import _safe_navigation_failure
+    from cardscanr_market_engine.providers.errors import ProviderError
+    exc={"TIMEOUT":WebSocketTimeoutException,"DISCONNECTED":WebSocketConnectionClosedException,"ERROR":RuntimeError}[reason]
+    with pytest.raises(RuntimeError) as err:input_step(stage,Mock(side_effect=exc("private-data")))
+    code=f"SOLD_INPUT_{stage}_{reason}"
+    assert str(err.value)==code
+    assert _safe_navigation_failure(ProviderError("fixture",diagnostics={"desktopNav":{"search":{"stage":"sold_click","resultCode":code}}}))=={"navigationStage":"sold_click","navigationCode":code}
+
+
+@pytest.mark.parametrize("last_check,expected",[([12,34],None),(None,"SOLD_POINT_RECHECK_FAILED"),("challenge","CHALLENGE_REQUIRED"),("unknown_visibility","NATIVE_PRICING_TAB_STATE_UNKNOWN")])
+def test_activation_rechecks_without_scrolling_and_stops_on_change(monkeypatch,last_check,expected):
+    from cardscanr_market_engine.providers import desktop_win32_ebay_nav as nav
+    session=Mock();session.evaluate_function.side_effect=[[12,34],[12,34],last_check]
+    monkeypatch.setattr(nav,"_page_socket",lambda _: ("target","fixture-socket"))
+    monkeypatch.setattr(nav,"DirectCdpSession",lambda *a,**kw:session)
+    monkeypatch.setattr(nav,"_require_gate",lambda _:None)
+    if expected:
+        with pytest.raises(RuntimeError,match=expected):nav._activate_control("target",{"url":"fixture"},"sold")
+    else:nav._activate_control("target",{"url":"fixture"},"sold")
+    checks=[c.args[1] for c in session.evaluate_function.call_args_list]
+    assert "verifyOnly" not in checks[0]
+    assert all(c["verifyOnly"] and c["expectedPoint"]==[12,34] for c in checks[1:])
+    assert [c.args[1]["type"] for c in session.call.call_args_list]==(["mouseMoved"] if expected else ["mouseMoved","mousePressed","mouseReleased"])
