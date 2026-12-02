@@ -49,7 +49,7 @@ _CHALLENGE_UI = "(" + CHALLENGE_UI_JS + ")()"
 _STATE = "(() => {" + _CONTROLS + r"""
     return {url: location.href, title: document.title, body: document.body?.innerText.slice(0, 60000) || '',
         field: !!field, query: field?.value, form: field?.form?.action, method: field?.form?.method,
-        submit: !!controls.submit, sold: !!controls.sold, challengeUi: """ + _CHALLENGE_UI + """};
+        submit: !!controls.submit, sold: !!controls.sold, visibility: document.visibilityState, challengeUi: """ + _CHALLENGE_UI + """};
 })()"""
 
 _recovery_guard: ContextVar[Callable[[str | None], None] | None] = ContextVar(
@@ -172,6 +172,7 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
         verify_recovery_browser(target)
         activation_js = "(args) => {" + _CONTROLS + r"""
                 if (location.href !== args.url) return false;
+                if (document.visibilityState !== 'visible') return 'hidden';
                 const control = controls[args.control];
                 if (!control || (args.control === 'submit' && field.value !== args.query)) return false;
                 control.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
@@ -202,6 +203,8 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
             }"""
         args = {"url": state["url"], "control": control, "query": state.get("query")}
         activated = session.evaluate_function(activation_js, args, timeout=4)
+        if activated == "hidden":
+            raise RuntimeError("NATIVE_PRICING_TAB_HIDDEN")
         if activated == "challenge":
             raise RuntimeError("CHALLENGE_REQUIRED")
         if control == "sold":
@@ -215,6 +218,8 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
             _require_gate("AU")
             verify_recovery_browser(target)
             confirmed = session.evaluate_function(activation_js, args, timeout=4)
+            if confirmed == "hidden":
+                raise RuntimeError("NATIVE_PRICING_TAB_HIDDEN")
             if confirmed == "challenge":
                 raise RuntimeError("CHALLENGE_REQUIRED")
             if confirmed != activated:
@@ -231,6 +236,13 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
             session.call("Input.insertText", {"text": query})
     finally:
         session.close()
+
+
+def _require_visible_tab(state: dict) -> None:
+    # Do not consume a live attempt when the browser has no visible pricing tab.
+    # No foreground stealing, visibility emulation, or bypass of marketplace gates.
+    if state.get("visibility") != "visible":
+        raise RuntimeError("NATIVE_PRICING_TAB_HIDDEN")
 
 
 def _search_form(state: dict) -> bool:
@@ -318,6 +330,7 @@ def navigate_query_to_sold(
                 raise RuntimeError("NATIVE_PRICING_BROWSER_NOT_READY")
             target, state = _read()
             _check_page(state, allow_blank=True)
+            _require_visible_tab(state)
             _window(pid)
             if state["url"] == "about:blank" or (reset_homepage and state["url"] != _HOME):
                 _require_gate(market)
@@ -336,6 +349,7 @@ def navigate_query_to_sold(
                 raise RuntimeError("NATIVE_PRICING_BROWSER_OWNER_CHANGED")
             _require_gate(market)
             state = _wait(target, lambda s: _search_form(s) and s.get("query") == query, timeout=8)
+            _require_visible_tab(state)
             verify_recovery_browser(target)
             event = emit_search_submission_started(
                 attempt_id=attempt_id, price_key_id=price_key_id, query=query, market=market,
@@ -364,6 +378,7 @@ def navigate_query_to_sold(
             _require_gate(market)
             _, state = _read(target)
             _check_page(state)
+            _require_visible_tab(state)
             if not ordinary_results(state) or not state.get("sold"):
                 raise RuntimeError("SOLD_CONTROL_CHANGED")
             search["stage"] = "sold_click"
