@@ -196,6 +196,22 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
                         || !current.searchParams.get('_nkw')
                         || destination.searchParams.get('_nkw') !== current.searchParams.get('_nkw')
                         || destination.searchParams.get('LH_Sold') !== '1') return false;
+                    // Modern selection-group links wrap an actual checkbox. Use
+                    // that unique enabled unchecked input, not its text container.
+                    const inputs = [...control.querySelectorAll('input[type="checkbox"]')];
+                    if (inputs.length) {
+                        if (inputs.length !== 1 || inputs[0].disabled || inputs[0].checked
+                            || inputs[0].getAttribute('aria-disabled') === 'true') return false;
+                        const input = inputs[0];
+                        if (visible(input)) return point(input);
+                        // eBay's rendered checkbox icon is the visible control;
+                        // the native input may be display:none. Never click it.
+                        const wrapper = input.parentElement;
+                        const icon = input.nextElementSibling;
+                        if (!wrapper?.matches('span.checkbox') || !icon?.matches('span.checkbox__icon')
+                            || !control.contains(wrapper) || !visible(icon)) return false;
+                        return point(icon);
+                    }
                     return point(control);
                 }
                 control.click();

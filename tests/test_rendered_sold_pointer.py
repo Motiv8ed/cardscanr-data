@@ -7,7 +7,7 @@ import pytest
 from cardscanr_market_engine.providers import desktop_win32_ebay_nav as nav
 
 
-@pytest.mark.parametrize("case", ["normal", "wrong_query", "new_tab", "wrong_origin", "overlay", "gate", "changed"])
+@pytest.mark.parametrize("case", ["normal", "checkbox", "checkbox_icon", "hidden_no_icon", "disabled_checkbox", "checked_checkbox", "multiple_checkboxes", "wrong_query", "new_tab", "wrong_origin", "overlay", "gate", "changed"])
 def test_sold_pointer_uses_visible_same_search_link(monkeypatch, case):
     playwright = pytest.importorskip("playwright.sync_api")
     chrome = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Google/Chrome/Application/chrome.exe"
@@ -19,7 +19,18 @@ def test_sold_pointer_uses_visible_same_search_link(monkeypatch, case):
     if case == "wrong_origin": href = href.replace("www.ebay.com.au", "example.invalid")
     target = ' target="_blank"' if case == "new_tab" else ""
     overlay = '<div style="position:fixed;inset:0;z-index:99;background:white"></div>' if case == "overlay" else ""
-    html = f'<a style="display:block;width:100px" href="{href}"{target}><span>Sold items</span></a>' + overlay
+    if case in {"checkbox", "checkbox_icon", "hidden_no_icon", "disabled_checkbox", "checked_checkbox", "multiple_checkboxes"}:
+        attr = ' disabled' if case == "disabled_checkbox" else ' checked' if case == "checked_checkbox" else ''
+        extra = '<input type="checkbox">' if case == "multiple_checkboxes" else ''
+        # A real checkbox has its own activation handler; clicking the text
+        # container has no effect. All destination requests are routed locally.
+        html = f'<a style="display:flex;width:200px" href="{href}"><input type="checkbox"{attr}>{extra}<div style="flex:1">Sold items</div></a>'
+        if case in {"checkbox_icon", "hidden_no_icon"}:
+            icon = '<span class="checkbox__icon" style="display:inline-block;width:18px;height:18px;background:#ddd"></span>' if case == "checkbox_icon" else ''
+            html = html.replace('<input type="checkbox">', '<span class="checkbox"><input type="checkbox" style="display:none">'+icon+'</span>')
+        html += """<script>document.querySelector('a').addEventListener('click',e=>{e.preventDefault();if(e.target.matches('input[type=checkbox],.checkbox__icon'))location.href=e.currentTarget.href;});</script>"""
+    else:
+        html = f'<a style="display:block;width:100px" href="{href}"{target}><span>Sold items</span></a>' + overlay
     with playwright.sync_playwright() as p:
         b = p.chromium.launch(executable_path=str(chrome), headless=True, args=["--disable-background-networking"])
         try:
@@ -48,7 +59,7 @@ def test_sold_pointer_uses_visible_same_search_link(monkeypatch, case):
             monkeypatch.setattr(nav, "DirectCdpSession", Adapter)
             monkeypatch.setattr(nav, "_page_socket", lambda target: (target, "fixture"))
             monkeypatch.setattr(nav, "_require_gate", gate)
-            if case == "normal":
+            if case in {"normal", "checkbox", "checkbox_icon"}:
                 nav._activate_control("fixture", {"url": url}, "sold")
                 page.wait_for_url(url + "&LH_Sold=1")
                 assert events == [("Input.dispatchMouseEvent", "mousePressed"), ("Input.dispatchMouseEvent", "mouseReleased")]
