@@ -125,6 +125,89 @@ def test_recovery_refuses_new_incident_even_with_reviewed_hashes(reviewed_state,
     assert not load_availability(market="AU").probe_in_flight
 
 
+@pytest.mark.parametrize(
+    "mismatch, expected",
+    [
+        (None, "REACHED_REVIEWED_BROWSER_CHECK"),
+        ("still_waiting", "REVIEWED_INCIDENT_NOT_RECONCILED"),
+        ("wrong_reference", "REVIEWED_INCIDENT_NOT_RECONCILED"),
+        ("wrong_incident", "REVIEWED_INCIDENT_NOT_RECONCILED"),
+        ("wrong_time", "REVIEWED_INCIDENT_NOT_RECONCILED"),
+        ("wrong_market", "REVIEWED_INCIDENT_NOT_RECONCILED"),
+        ("rate_limit", "REVIEWED_INCIDENT_NOT_RECONCILED"),
+        ("provider_challenge", "REVIEWED_INCIDENT_NOT_RECONCILED"),
+        ("independent_challenge", "RECOVERY_GATE_NOT_OPEN"),
+        ("independent_auth", "RECOVERY_GATE_NOT_OPEN"),
+        ("independent_cooldown", "RECOVERY_GATE_NOT_OPEN"),
+        ("local_runtime_hold", "REVIEWED_INCIDENT_NOT_RECONCILED"),
+    ],
+)
+def test_reviewed_expired_transient_requires_exact_nonchallenge_incident(
+    reviewed_state, monkeypatch, mismatch, expected,
+):
+    from cardscanr_market_engine import native_local_fault_hold
+
+    path, review = reviewed_state
+    now = datetime.now(timezone.utc)
+    recorded = now - timedelta(hours=2)
+    cooldown_until = recorded + timedelta(minutes=15)
+    next_probe_at = now + timedelta(minutes=1) if mismatch == "still_waiting" else now - timedelta(minutes=1)
+    ref = "TEMPORARY_EBAY_SERVER_FAILURE: fixture ordinary server failure"
+    if mismatch == "rate_limit":
+        ref = "EBAY_RATE_LIMITED: fixture"
+    save_availability(EbayAvailabilitySnapshot(
+        state="COOLDOWN", market="AU", last_outcome="TEMPORARY_EBAY_SERVER_FAILURE",
+        last_sorry_at=recorded, next_probe_at=next_probe_at,
+        last_failure_reference=ref,
+    ), force=True)
+    fixture = {
+        "incidentId": "reviewed-sorry", "market": "GB" if mismatch == "wrong_market" else "AU",
+        "incidentType": "TRANSIENT_EBAY_SORRY", "status": "active", "classification": "TRANSIENT_EBAY",
+        "recordedAt": (recorded - timedelta(seconds=1) if mismatch == "wrong_time" else recorded).isoformat(),
+        "derived": {
+            "availabilityFailureReference": "other outage" if mismatch == "wrong_reference" else ref,
+            "marketplaceCooldownIncidentId": "other-incident" if mismatch == "wrong_incident" else "reviewed-sorry",
+            "marketplaceCooldownReason": "TRANSIENT_EBAY",
+            "marketplaceCooldownRecordedAt": recorded.isoformat(),
+            "marketplaceCooldownUntil": cooldown_until.isoformat(),
+        },
+        "evidence": {
+            "failureCategory": "TRANSIENT_EBAY", "automaticResumeAllowed": False,
+            "providerReportedChallenge": mismatch == "provider_challenge",
+        },
+    }
+    incidents = {"reviewed-sorry": fixture}
+    if mismatch in {"independent_challenge", "independent_auth"}:
+        kind = "CHALLENGE" if mismatch == "independent_challenge" else "AUTH"
+        incidents["separate-incident"] = {
+            "incidentId": "separate-incident", "market": "AU", "incidentType": kind,
+            "status": "active", "classification": kind + "_REQUIRED",
+        }
+    if mismatch == "independent_cooldown":
+        from cardscanr_market_engine.marketplace_ops_state import record_marketplace_cooldown
+
+        record_marketplace_cooldown("AU", reason="TRANSIENT_EBAY", now=now, minutes=15)
+    (path.parent / "incidents.json").write_text(json.dumps({"version": 1, "incidents": incidents}), encoding="utf-8")
+    if mismatch == "local_runtime_hold":
+        monkeypatch.setattr(native_local_fault_hold, "hold_digest", lambda _path: "fixture-hold")
+        review["localHoldSha256"] = "fixture-hold"
+    review["incidentId"] = "reviewed-sorry"
+    review["browserIdentity"] = {"pid": 1, "sessionId": 1, "targetId": "page", "browserId": "browser"}
+    review["stateSha256"] = recovery._reviewed_state()
+    path.write_text(json.dumps(review), encoding="utf-8")
+    before = recovery._reviewed_state()
+
+    def stop_at_browser(*_args):
+        raise RuntimeError("REACHED_REVIEWED_BROWSER_CHECK")
+
+    monkeypatch.setattr(recovery, "_assert_reviewed_browser", stop_at_browser)
+    with pytest.raises(RuntimeError, match=expected):
+        recovery.run_native_recovery(path, recovery.APPROVAL)
+    assert recovery._reviewed_state() == before
+    assert not load_availability(market="AU").probe_in_flight
+    assert not (path.parent / "native_recovery_receipts").exists()
+
+
 @pytest.mark.parametrize("operation", ["navigate", "submit"])
 @pytest.mark.parametrize("change", ["expiry", "pid", "sessionId", "targetId", "browserId"])
 def test_recovery_revalidates_at_browser_action(monkeypatch, operation, change):

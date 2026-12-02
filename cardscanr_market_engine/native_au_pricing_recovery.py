@@ -1,4 +1,4 @@
-"""One owner-reviewed Windows AU probe after separate incident reconciliation."""
+"""One owner-reviewed Windows AU probe after incident reconciliation or verified transient expiry."""
 from __future__ import annotations
 
 import hashlib
@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 from urllib.parse import urlsplit
 
-from .control_plane_incidents import get_incident, incidents_path
+from .control_plane_incidents import INCIDENT_TYPE_TRANSIENT_EBAY, get_incident, incidents_path
 from .ebay_availability import (
     begin_probe, record_challenge, record_healthy_browser_check, record_sorry,
     release_probe_local_failure, state_path as availability_path,
@@ -210,6 +210,55 @@ def _safe_navigation_failure(exc: ProviderError) -> dict:
     return result
 
 
+def _matches_expired_transient_incident(
+    incident: dict, incident_id: str, availability: dict, *, now: datetime
+) -> bool:
+    """Bind a single reviewed probe to the exact SORRY outage that just expired.
+
+    A transient incident remains in the ledger as historical evidence. It must
+    not be reclassified, cleared, or used to authorize a different hold.
+    """
+    if (
+        incident.get("incidentId") != incident_id
+        or incident.get("market") != "AU"
+        or incident.get("incidentType") != INCIDENT_TYPE_TRANSIENT_EBAY
+        or incident.get("status") != "active"
+        or incident.get("classification") != "TRANSIENT_EBAY"
+        or availability.get("state") != "PROBE_REQUIRED"
+        or availability.get("lastOutcome") != "cooldown_expired_probe_required"
+        or availability.get("lastChallengeIncidentId")
+    ):
+        return False
+    derived = incident.get("derived")
+    evidence = incident.get("evidence")
+    if not isinstance(derived, dict) or not isinstance(evidence, dict):
+        return False
+    reference = availability.get("lastFailureReference")
+    if (
+        not isinstance(reference, str)
+        or not reference.startswith("TEMPORARY_EBAY_SERVER_FAILURE:")
+        or derived.get("availabilityFailureReference") != reference
+        or derived.get("marketplaceCooldownIncidentId") != incident_id
+        or derived.get("marketplaceCooldownReason") != "TRANSIENT_EBAY"
+        or evidence.get("failureCategory") != "TRANSIENT_EBAY"
+        or evidence.get("providerReportedChallenge") is not False
+        or evidence.get("automaticResumeAllowed") is not False
+    ):
+        return False
+    try:
+        recorded = parse_utc(incident.get("recordedAt"))
+        derived_recorded = parse_utc(derived.get("marketplaceCooldownRecordedAt"))
+        last_sorry = parse_utc(availability.get("lastSorryAt"))
+        cooldown_until = parse_utc(derived.get("marketplaceCooldownUntil"))
+        probe_at = parse_utc(availability.get("nextProbeAt"))
+    except (TypeError, ValueError):
+        return False
+    return bool(
+        recorded and recorded == derived_recorded == last_sorry
+        and cooldown_until and probe_at and recorded < cooldown_until <= probe_at <= now
+    )
+
+
 def run_native_recovery(review_file: Path | None, approval: str) -> dict:
     if approval != APPROVAL or review_file is None:
         raise RuntimeError("OWNER_APPROVAL_REQUIRED")
@@ -244,8 +293,15 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
                   and local_digest is not None and incident_id == "local-runtime-hold")
     if not local_only:
         incident = get_incident(incident_id) or {}
-        if (incident.get("market") != "AU" or incident.get("incidentType") != "CHALLENGE"
-                or incident.get("status") not in {"resolved", "invalidated"}):
+        reconciled_challenge = (
+            incident.get("market") == "AU" and incident.get("incidentType") == "CHALLENGE"
+            and incident.get("status") in {"resolved", "invalidated"}
+        )
+        expired_transient = (
+            local_digest is None
+            and _matches_expired_transient_incident(incident, incident_id, availability, now=now)
+        )
+        if not reconciled_challenge and not expired_transient:
             raise RuntimeError("REVIEWED_INCIDENT_NOT_RECONCILED")
     if (not gate.allowed or gate.availability_state != "PROBE_REQUIRED" or gate.probe_in_flight
             or availability.get("lastOutcome") not in REVIEW_OUTCOMES):
