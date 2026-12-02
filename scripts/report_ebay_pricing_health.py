@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import os
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -64,6 +64,49 @@ _DB_HEARTBEAT_GATED_STATES = frozenset(
 )
 
 
+def _logical_python_worker_pids(rows: list[dict]) -> list[int]:
+    """Do not double-count the Windows venv redirector and interpreter.
+
+    Require a direct parent, identical command line and the Scripts-to-base
+    interpreter shape. Incomplete or ambiguous evidence never hides a worker.
+    """
+    by_pid = {
+        row["ProcessId"]: row
+        for row in rows
+        if isinstance(row, dict) and type(row.get("ProcessId")) is int and row["ProcessId"] > 0
+    }
+    redirectors = set()
+    for pid, child in by_pid.items():
+        parent_pid = child.get("ParentProcessId")
+        if type(parent_pid) is not int or parent_pid == pid:
+            continue
+        parent = by_pid.get(parent_pid)
+        if parent is None:
+            continue
+        command = child.get("CommandLine")
+        child_exe = child.get("ExecutablePath")
+        parent_exe = parent.get("ExecutablePath")
+        if (
+            not isinstance(command, str)
+            or not command.strip()
+            or command != parent.get("CommandLine")
+            or not isinstance(child_exe, str)
+            or not isinstance(parent_exe, str)
+            or not child_exe
+            or not parent_exe
+        ):
+            continue
+        child_path, parent_path = PureWindowsPath(child_exe), PureWindowsPath(parent_exe)
+        if (
+            parent_path.parent.name.lower() == "scripts"
+            and child_path.parent.name.lower() != "scripts"
+            and child_path.name.lower() == parent_path.name.lower()
+            and parent_path.name.lower() in {"python.exe", "pythonw.exe"}
+        ):
+            redirectors.add(parent_pid)
+    return sorted(by_pid.keys() - redirectors)
+
+
 def _count_python_workers(needle: str) -> list[int]:
     try:
         import subprocess
@@ -76,15 +119,21 @@ def _count_python_workers(needle: str) -> list[int]:
                 (
                     "Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe'\" | "
                     f"Where-Object {{ $_.CommandLine -like '*{needle}*' }} | "
-                    "Select-Object -ExpandProperty ProcessId"
+                    "Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine | "
+                    "ConvertTo-Json -Compress"
                 ),
             ],
             capture_output=True,
             text=True,
             check=False,
         )
-        return [int(line.strip()) for line in (completed.stdout or "").splitlines() if line.strip().isdigit()]
-    except Exception:
+        if completed.returncode != 0:
+            return []
+        payload = json.loads(completed.stdout.lstrip("\ufeff"))
+        if isinstance(payload, dict):
+            payload = [payload]
+        return _logical_python_worker_pids(payload) if isinstance(payload, list) else []
+    except (OSError, ValueError):
         return []
 
 
