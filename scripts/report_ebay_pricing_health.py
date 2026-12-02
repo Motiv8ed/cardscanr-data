@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from cardscanr_market_engine.config import REPORTS_DIR, supabase_secret_key_from_env
+from cardscanr_market_engine.ebay_browser_work_gate import evaluate_ebay_browser_work_gate
 from cardscanr_market_engine.owned_daily_enablement import BUDGET_LEDGER_PATH, STATUS_PATH
 from cardscanr_market_engine.marketplace_ops_state import (
     SUPPORTED_LIVE_MARKETS,
@@ -241,6 +242,34 @@ def _market_from_fingerprint_or_key(row: dict, keys_by_id: dict[str, dict]) -> s
     return ""
 
 
+def _au_availability_for_report(*, current: datetime) -> dict:
+    """Project the live-operation gate without claiming or persisting a probe."""
+    gate = evaluate_ebay_browser_work_gate(market="AU", now=current)
+    availability = gate.availability or {}
+    return {
+        "liveAllowed": gate.allowed,
+        "state": gate.availability_state,
+        "nextProbeAt": availability.get("nextProbeAt"),
+        "probeInFlight": gate.probe_in_flight,
+        "lastOutcome": availability.get("lastOutcome"),
+        "stateIntegrityOk": gate.state_integrity_ok,
+        "activeChallenges": gate.active_challenge_count,
+    }
+
+
+def _market_health_with_au_availability(health: str, availability: dict) -> str:
+    """Recent prices show history, not readiness while the live gate is closed."""
+    if not availability["stateIntegrityOk"]:
+        return "ERROR"
+    if health in {"AUTH_REQUIRED", "CHALLENGE_REQUIRED"}:
+        return health
+    if availability["activeChallenges"] or availability["state"] == "CHALLENGE_REQUIRED":
+        return "CHALLENGE_REQUIRED"
+    if not availability["liveAllowed"] and health in {"HEALTHY", "NO_RECENT_SUCCESS"}:
+        return "DEFERRED"
+    return health
+
+
 def build_health_report(*, client: SupabaseMarketEngineClient, now: datetime | None = None) -> dict:
     current = now or utc_now()
     recent_start = current - timedelta(hours=RECENT_WINDOW_HOURS)
@@ -378,6 +407,10 @@ def build_health_report(*, client: SupabaseMarketEngineClient, now: datetime | N
             else:
                 health = "NO_RECENT_SUCCESS"
 
+        availability = _au_availability_for_report(current=current) if market == "AU" and enabled else None
+        if availability is not None:
+            health = _market_health_with_au_availability(health, availability)
+
         markets[market] = {
             "enabled": enabled,
             "health": health,
@@ -390,6 +423,7 @@ def build_health_report(*, client: SupabaseMarketEngineClient, now: datetime | N
             "authFailuresRecent": len(market_auth),
             "challengeFailuresRecent": len(market_challenge),
             "cooldown": cooldown.to_dict() if cooldown else None,
+            **({"availabilityGate": availability} if availability is not None else {}),
         }
 
     worker_pids = _count_python_workers("workers/market_price_worker.py")
