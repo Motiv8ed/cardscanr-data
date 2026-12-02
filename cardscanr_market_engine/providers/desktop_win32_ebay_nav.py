@@ -240,15 +240,13 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
                 raise RuntimeError("CHALLENGE_REQUIRED")
             if confirmed != activated:
                 raise RuntimeError("Rendered pricing control changed or is obscured")
-            x, y = activated
-            session.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y,
-                         "button": "left", "buttons": 1, "clickCount": 1}, timeout=4)
-            if trace is not None:
-                trace.bump("pressAcknowledged")
-            session.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y,
-                         "button": "left", "buttons": 0, "clickCount": 1}, timeout=4)
-            if trace is not None:
-                trace.bump("releaseAcknowledged")
+            from .native_browser_input import click_once
+            def confirm_before_press():
+                _require_gate("AU")
+                verify_recovery_browser(target)
+                if session.evaluate_function(activation_js, args, timeout=4) != activated:
+                    raise RuntimeError("Rendered pricing control changed or is obscured")
+            click_once(session, activated, confirm_before_press=confirm_before_press, trace=trace)
             return
         if activated is not True:
             raise RuntimeError("Rendered pricing control changed or is obscured")

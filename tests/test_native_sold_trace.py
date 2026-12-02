@@ -1,4 +1,6 @@
 import json
+import ctypes
+import os
 import subprocess
 import tempfile
 import time
@@ -34,6 +36,7 @@ def test_trace_distinguishes_click_redirect_and_sold_commit_without_private_cont
 
 @pytest.mark.parametrize("mode", ["normal", "prevented", "off_target"])
 def test_real_cdp_passive_click_and_document_trace(mode):
+    if os.name != "nt": pytest.skip("Windows native background fixture")
     prevented = mode == "prevented"
     off_target = mode == "off_target"
     from cardscanr_market_engine.native_windows_pricing_browser import _executable
@@ -51,16 +54,16 @@ def test_real_cdp_passive_click_and_document_trace(mode):
     try:
         with tempfile.TemporaryDirectory(prefix='cardscanr-sold-trace-') as directory:
             root=Path(directory)
-            proc=subprocess.Popen([str(chrome),'--headless=new','--remote-debugging-port=0',f'--user-data-dir={root}','--no-first-run','--disable-background-networking','--disable-sync','--disable-component-update','about:blank'])
+            proc=subprocess.Popen([str(chrome),'--remote-debugging-port=0',f'--user-data-dir={root}','--no-first-run','--disable-background-networking','--disable-sync','--disable-component-update','--no-startup-window'], creationflags=subprocess.CREATE_NO_WINDOW)
             try:
-                for _ in range(100):
+                for _ in range(200):
                     if (root/'DevToolsActivePort').exists(): break
                     time.sleep(.1)
                 port,path=(root/'DevToolsActivePort').read_text().splitlines()[:2]
-                browser=DirectCdpSession(f'ws://127.0.0.1:{port}{path}',suppress_origin=True)
-                target=next(t['targetId'] for t in browser.call('Target.getTargets')['targetInfos'] if t['type']=='page')
-                page=DirectCdpSession(f'ws://127.0.0.1:{port}/devtools/page/{target}',suppress_origin=True)
-                page.call('Page.navigate',{'url':url})
+                browser=DirectCdpSession(f'ws://127.0.0.1:{port}{path}',suppress_origin=True,timeout=15)
+                target=browser.call('Target.createTarget',{'url':'about:blank','newWindow':True,'background':True,'width':1050,'height':760},timeout=15)['targetId']
+                page=DirectCdpSession(f'ws://127.0.0.1:{port}/devtools/page/{target}',suppress_origin=True,timeout=15)
+                page.call('Page.navigate',{'url':url},timeout=15)
                 for _ in range(40):
                     if page.evaluate('!!document.querySelector("a")'): break
                     time.sleep(.1)
@@ -68,14 +71,22 @@ def test_real_cdp_passive_click_and_document_trace(mode):
                 point=page.evaluate('(()=>{const r=document.querySelector("a").getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()')
                 if off_target: point = [300, 100]
                 # Match native production: short-lived input connection, separate observer.
+                from ctypes import wintypes
+                u=ctypes.windll.user32
+                time.sleep(.5)
+                fg=u.GetForegroundWindow(); before=wintypes.POINT(); u.GetCursorPos(ctypes.byref(before))
+                foreground_pid=wintypes.DWORD();u.GetWindowThreadProcessId(fg,ctypes.byref(foreground_pid))
+                assert foreground_pid.value!=proc.pid, 'Fixture must begin behind another window'
                 sender = DirectCdpSession(f'ws://127.0.0.1:{port}/devtools/page/{target}',suppress_origin=True)
                 try:
-                    for kind,buttons in [('mousePressed',1),('mouseReleased',0)]:
-                        sender.call('Input.dispatchMouseEvent',{'type':kind,'x':point[0],'y':point[1],'button':'left','buttons':buttons,'clickCount':1})
-                        trace.bump('pressAcknowledged' if buttons else 'releaseAcknowledged')
+                    from cardscanr_market_engine.providers.native_browser_input import click_once
+                    click_once(sender, point, confirm_before_press=lambda: None, trace=trace)
                 finally: sender.close()
                 for _ in range(15):
                     time.sleep(.1);trace.drain()
+                after=wintypes.POINT();u.GetCursorPos(ctypes.byref(after))
+                assert u.GetForegroundWindow()==fg, 'Browser input raised the pricing window'
+                assert (before.x,before.y)==(after.x,after.y), 'Cursor moved during acceptance test'
                 data=trace.finish();trace=None
                 assert data['traceReady'] and not data['traceIncomplete']
                 assert data['pressAcknowledged']==1 and data['releaseAcknowledged']==1
@@ -93,8 +104,8 @@ def test_real_cdp_passive_click_and_document_trace(mode):
                     except Exception: pass
                     browser.close()
                 if proc:
-                    try: proc.wait(timeout=8)
-                    except subprocess.TimeoutExpired: proc.terminate();proc.wait(timeout=5)
+                    try: proc.wait(timeout=20)
+                    except subprocess.TimeoutExpired: proc.terminate();proc.wait(timeout=20)
     finally:
         server.shutdown();server.server_close()
 
