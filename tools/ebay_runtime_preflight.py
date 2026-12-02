@@ -27,9 +27,9 @@ def readiness():
             ready = ready and all(receipt.get(key) is True for key in (
                 "xvfbReady", "x11NavigationRuntimeReady", "preSubmitGuiReady"))
         if mode in {"desktop_win32", "desktop", "real_desktop"}:
-            ready = ready and receipt.get("pricingTabVisible") is True
-            if receipt.get("reasonCodes") == ["NATIVE_PRICING_TAB_HIDDEN"]:
-                return {"ready": False, "reason": "native_pricing_tab_hidden"}
+            ready = ready and receipt.get("pricingTabVisibility") in {"visible", "hidden"}
+            if receipt.get("reasonCodes") == ["NATIVE_PRICING_TAB_STATE_UNKNOWN"]:
+                return {"ready": False, "reason": "native_pricing_tab_state_unknown"}
         return {"ready": bool(ready), "reason": "ready" if ready else "local_runtime_not_ready"}
     except Exception:
         # Do not disclose raw exception strings or browser target URLs.

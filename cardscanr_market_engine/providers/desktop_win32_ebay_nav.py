@@ -172,7 +172,7 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
         verify_recovery_browser(target)
         activation_js = "(args) => {" + _CONTROLS + r"""
                 if (location.href !== args.url) return false;
-                if (document.visibilityState !== 'visible') return 'hidden';
+                if (!['visible', 'hidden'].includes(document.visibilityState)) return 'unknown_visibility';
                 const control = controls[args.control];
                 if (!control || (args.control === 'submit' && field.value !== args.query)) return false;
                 control.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
@@ -196,6 +196,22 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
                         || !current.searchParams.get('_nkw')
                         || destination.searchParams.get('_nkw') !== current.searchParams.get('_nkw')
                         || destination.searchParams.get('LH_Sold') !== '1') return false;
+                    // Modern selection-group links wrap an actual checkbox. Use
+                    // that unique enabled unchecked input, not its text container.
+                    const inputs = [...control.querySelectorAll('input[type="checkbox"]')];
+                    if (inputs.length) {
+                        if (inputs.length !== 1 || inputs[0].disabled || inputs[0].checked
+                            || inputs[0].getAttribute('aria-disabled') === 'true') return false;
+                        const input = inputs[0];
+                        if (visible(input)) return point(input);
+                        // eBay's rendered checkbox icon is the visible control;
+                        // the native input may be display:none. Never click it.
+                        const wrapper = input.parentElement;
+                        const icon = input.nextElementSibling;
+                        if (!wrapper?.matches('span.checkbox') || !icon?.matches('span.checkbox__icon')
+                            || !control.contains(wrapper) || !visible(icon)) return false;
+                        return point(icon);
+                    }
                     return point(control);
                 }
                 control.click();
@@ -203,8 +219,8 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
             }"""
         args = {"url": state["url"], "control": control, "query": state.get("query")}
         activated = session.evaluate_function(activation_js, args, timeout=4)
-        if activated == "hidden":
-            raise RuntimeError("NATIVE_PRICING_TAB_HIDDEN")
+        if activated == "unknown_visibility":
+            raise RuntimeError("NATIVE_PRICING_TAB_STATE_UNKNOWN")
         if activated == "challenge":
             raise RuntimeError("CHALLENGE_REQUIRED")
         if control == "sold":
@@ -218,8 +234,8 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
             _require_gate("AU")
             verify_recovery_browser(target)
             confirmed = session.evaluate_function(activation_js, args, timeout=4)
-            if confirmed == "hidden":
-                raise RuntimeError("NATIVE_PRICING_TAB_HIDDEN")
+            if confirmed == "unknown_visibility":
+                raise RuntimeError("NATIVE_PRICING_TAB_STATE_UNKNOWN")
             if confirmed == "challenge":
                 raise RuntimeError("CHALLENGE_REQUIRED")
             if confirmed != activated:
@@ -238,11 +254,12 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
         session.close()
 
 
-def _require_visible_tab(state: dict) -> None:
-    # Do not consume a live attempt when the browser has no visible pricing tab.
-    # No foreground stealing, visibility emulation, or bypass of marketplace gates.
-    if state.get("visibility") != "visible":
-        raise RuntimeError("NATIVE_PRICING_TAB_HIDDEN")
+def _require_known_tab_state(state: dict) -> None:
+    # Windows Chrome can report hidden for an ordinary background tab whose
+    # rendered controls receive pointer events. Visibility is diagnostic only;
+    # ownership, exact control hit testing and marketplace gates remain mandatory.
+    if state.get("visibility") not in {"visible", "hidden"}:
+        raise RuntimeError("NATIVE_PRICING_TAB_STATE_UNKNOWN")
 
 
 def _search_form(state: dict) -> bool:
@@ -330,7 +347,8 @@ def navigate_query_to_sold(
                 raise RuntimeError("NATIVE_PRICING_BROWSER_NOT_READY")
             target, state = _read()
             _check_page(state, allow_blank=True)
-            _require_visible_tab(state)
+            _require_known_tab_state(state)
+            search["initialTabVisibility"] = state["visibility"]
             _window(pid)
             if state["url"] == "about:blank" or (reset_homepage and state["url"] != _HOME):
                 _require_gate(market)
@@ -349,7 +367,7 @@ def navigate_query_to_sold(
                 raise RuntimeError("NATIVE_PRICING_BROWSER_OWNER_CHANGED")
             _require_gate(market)
             state = _wait(target, lambda s: _search_form(s) and s.get("query") == query, timeout=8)
-            _require_visible_tab(state)
+            _require_known_tab_state(state)
             verify_recovery_browser(target)
             event = emit_search_submission_started(
                 attempt_id=attempt_id, price_key_id=price_key_id, query=query, market=market,
@@ -378,7 +396,8 @@ def navigate_query_to_sold(
             _require_gate(market)
             _, state = _read(target)
             _check_page(state)
-            _require_visible_tab(state)
+            _require_known_tab_state(state)
+            search["filterTabVisibility"] = state["visibility"]
             if not ordinary_results(state) or not state.get("sold"):
                 raise RuntimeError("SOLD_CONTROL_CHANGED")
             search["stage"] = "sold_click"

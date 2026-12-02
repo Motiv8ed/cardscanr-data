@@ -24,21 +24,25 @@ class StartupContractTests(unittest.TestCase):
     def test_native_does_not_require_xvfb(self):
         with patch.object(preflight, "resolved_ebay_browser_nav_mode", return_value="desktop_win32"), \
              patch.object(preflight, "probe_pre_live_runtime", return_value={
-                 "ready":True,"cdpReady":True,"chromeWindowReady":True,"pricingTabVisible":True}):
+                 "ready":True,"cdpReady":True,"chromeWindowReady":True,"pricingTabVisible":True,"pricingTabVisibility":"visible"}):
             self.assertTrue(preflight.readiness()["ready"])
 
-    def test_native_hidden_or_missing_visibility_blocks_start(self):
+    def test_native_missing_visibility_blocks_start(self):
         for receipt in (
             dict(ready=True, cdpReady=True, chromeWindowReady=True),
             dict(ready=False, cdpReady=True, chromeWindowReady=True,
-                 pricingTabVisible=False, reasonCodes=["NATIVE_PRICING_TAB_HIDDEN"]),
+                 pricingTabVisible=False, reasonCodes=["NATIVE_PRICING_TAB_STATE_UNKNOWN"]),
         ):
             with patch.object(preflight, "resolved_ebay_browser_nav_mode", return_value="desktop_win32"), \
                  patch.object(preflight, "probe_pre_live_runtime", return_value=receipt):
                 result = preflight.readiness()
                 self.assertFalse(result["ready"])
                 if "reasonCodes" in receipt:
-                    self.assertEqual(result["reason"], "native_pricing_tab_hidden")
+                    self.assertEqual(result["reason"], "native_pricing_tab_state_unknown")
+
+    def test_native_known_background_tab_can_pass_local_readiness(self):
+        with patch.object(preflight, "resolved_ebay_browser_nav_mode", return_value="desktop_win32"), patch.object(preflight, "probe_pre_live_runtime", return_value=dict(ready=True, cdpReady=True, chromeWindowReady=True, pricingTabVisible=False, pricingTabVisibility="hidden")):
+            self.assertTrue(preflight.readiness()["ready"])
 
     def test_unknown_mode_and_exceptions_fail_closed(self):
         with patch.object(preflight, "resolved_ebay_browser_nav_mode", return_value="unknown"), \
