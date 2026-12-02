@@ -170,8 +170,7 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
     session = DirectCdpSession(socket, timeout=4, suppress_origin=True)
     try:
         verify_recovery_browser(target)
-        activated = session.evaluate_function(
-            "(args) => {" + _CONTROLS + r"""
+        activation_js = "(args) => {" + _CONTROLS + r"""
                 if (location.href !== args.url) return false;
                 const control = controls[args.control];
                 if (!control || (args.control === 'submit' && field.value !== args.query)) return false;
@@ -185,14 +184,47 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
                 const challenge = """ + _CHALLENGE_UI + """;
                 if (challenge.visibleChallengeText || challenge.visibleCaptchaFrameCount
                     || challenge.visibleChallengeWidget) return "challenge";
+                if (args.control === 'sold') {
+                    // Use the rendered link, not a constructed filter URL. Restrict
+                    // the click to the same search, origin and browsing context.
+                    if (control.tagName !== 'A' || !control.hasAttribute('href')
+                        || control.hasAttribute('download')
+                        || (control.target && control.target !== '_self')) return false;
+                    const destination = new URL(control.href), current = new URL(location.href);
+                    if (destination.origin !== current.origin || destination.pathname !== current.pathname
+                        || !current.searchParams.get('_nkw')
+                        || destination.searchParams.get('_nkw') !== current.searchParams.get('_nkw')
+                        || destination.searchParams.get('LH_Sold') !== '1') return false;
+                    return point(control);
+                }
                 control.click();
                 return true;
-            }""",
-            {"url": state["url"], "control": control, "query": state.get("query")},
-            timeout=4,
-        )
+            }"""
+        args = {"url": state["url"], "control": control, "query": state.get("query")}
+        activated = session.evaluate_function(activation_js, args, timeout=4)
         if activated == "challenge":
             raise RuntimeError("CHALLENGE_REQUIRED")
+        if control == "sold":
+            if (not isinstance(activated, list) or len(activated) != 2
+                    or not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                               and 0 <= v < 100000 for v in activated)):
+                raise RuntimeError("Rendered pricing control changed or is obscured")
+            # Pointer input on the already inspected tab follows the normal link
+            # interaction path. Never retry a click or navigate directly to its URL.
+            # Recheck the work gate and browser immediately before dispatch.
+            _require_gate("AU")
+            verify_recovery_browser(target)
+            confirmed = session.evaluate_function(activation_js, args, timeout=4)
+            if confirmed == "challenge":
+                raise RuntimeError("CHALLENGE_REQUIRED")
+            if confirmed != activated:
+                raise RuntimeError("Rendered pricing control changed or is obscured")
+            x, y = activated
+            session.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y,
+                         "button": "left", "buttons": 1, "clickCount": 1}, timeout=4)
+            session.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y,
+                         "button": "left", "buttons": 0, "clickCount": 1}, timeout=4)
+            return
         if activated is not True:
             raise RuntimeError("Rendered pricing control changed or is obscured")
         if control == "field":
