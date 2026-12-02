@@ -183,11 +183,15 @@ def _safe_navigation_failure(exc: ProviderError) -> dict:
         "NATIVE_PRICING_TAB_HIDDEN", "NATIVE_PRICING_TAB_STATE_UNKNOWN",
         "SOLD_CONTROL_OR_BROWSER_OWNER_UNVERIFIED",
         "Rendered pricing control changed or is obscured",
-        "SOLD_STATE_NOT_VERIFIED", "MARKETPLACE_WORK_GATE_BLOCKED",
+        "SOLD_STATE_NOT_VERIFIED", "MARKETPLACE_WORK_GATE_BLOCKED", "SOLD_TRACE_ARM_FAILED",
         "CHALLENGE_REQUIRED", "EBAY_AUTH_REQUIRED",
         "TEMPORARY_EBAY_SERVER_FAILURE", "UNEXPECTED_PRICING_ORIGIN",
     }:
         result["navigationCode"] = code
+    from .providers.native_sold_trace import safe_trace
+    trace = safe_trace(search.get("soldTrace"))
+    if trace:
+        result["soldTrace"] = trace
     return result
 
 
