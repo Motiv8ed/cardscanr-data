@@ -484,6 +484,7 @@ def probe_pre_live_runtime(
         result = {
             "ready": False, "runtimeMode": runtime_mode, "navMode": "desktop_win32",
             "cdpPort": PORT, "cdpReady": False, "chromeWindowReady": False,
+            "pricingTabVisible": False,
             "reasonCodes": ["WINDOWS_BROWSER_UNVERIFIED"],
         }
         try:
@@ -494,7 +495,11 @@ def probe_pre_live_runtime(
                 _window(pid)
                 _, state = _read()
                 _check_page(state, allow_blank=True)
-                result.update(ready=True, cdpReady=True, chromeWindowReady=True, reasonCodes=[])
+                result.update(cdpReady=True, chromeWindowReady=True)
+                if state.get("visibility") != "visible":
+                    result["reasonCodes"] = ["NATIVE_PRICING_TAB_HIDDEN"]
+                    return result
+                result.update(ready=True, pricingTabVisible=True, reasonCodes=[])
         except Exception:
             pass
         return result
