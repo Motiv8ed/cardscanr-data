@@ -123,6 +123,28 @@ class MarketEngineSchedulerTests(unittest.TestCase):
             now_func=lambda: self.now,
         )
 
+    def test_regional_queue_watermark_ignores_other_markets_but_fails_closed(self) -> None:
+        from dataclasses import replace
+
+        def unavailable(*_):
+            raise RuntimeError("fixture queue read failed")
+
+        for scope, scoped, global_, depth, budget in [
+            ("allowed_markets", lambda markets: 2 if markets == ["AU"] else 999, lambda: 170, 2, 10),
+            ("global_fallback", unavailable, lambda: 170, 170, 0),
+            ("unavailable", unavailable, unavailable, 0, 0),
+        ]:
+            with self.subTest(scope=scope):
+                client = FakeSchedulerClient()
+                client.count_refresh_queue_depth_for_markets = scoped
+                client.count_refresh_queue_depth = global_
+                cfg = replace(fixed_config(allowed_markets=["AU"]),
+                              max_enqueues_per_run=10, queue_low_watermark=4, queue_high_watermark=12)
+                r = MarketPriceRefreshScheduler(client=client, config=cfg, now_func=lambda: self.now).run_once()
+                self.assertEqual(r["limits"]["queueDepthScope"], scope)
+                self.assertEqual(r["limits"]["queueDepthAtStart"], depth)
+                self.assertEqual(r["limits"]["effectiveEnqueueBudget"], budget)
+
     def test_missing_cache_candidate_gets_priority_50(self) -> None:
         scheduler = self.scheduler_for(FakeSchedulerClient())
         decision = scheduler.evaluate_candidate(
