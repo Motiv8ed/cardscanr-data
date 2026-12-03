@@ -109,6 +109,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--languages", default="en,ja")
     parser.add_argument(
+        "--collector-lookup-indexes",
+        action="store_true",
+        help="Opt in to additive NOCASE collector lookup indexes in language packs.",
+    )
+    parser.add_argument(
         "--catalogue-release-id",
         default="",
         help=(
@@ -305,6 +310,7 @@ def main(argv: list[str] | None = None) -> int:
         catalogue_release_id=release_id,
         languages=languages,
         include_sealed=True,
+        collector_lookup_indexes=args.collector_lookup_indexes,
     )
     persist_release_manifest(args.output_dir, release_id)
     # Strip local filesystem paths from the public-facing copy used for activation.
