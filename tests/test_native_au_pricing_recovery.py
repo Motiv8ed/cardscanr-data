@@ -496,3 +496,87 @@ def test_reviewed_local_hold_only_archived_after_verified_probe(reviewed_state,t
     assert load_availability(market="AU").state==("HEALTHY" if success else "PROBE_REQUIRED")
     if success:
         assert len(list(hold.parent.glob("*.recovered-*.json")))==1
+
+
+@pytest.mark.parametrize("case", ("valid", "submission", "partial_submission", "corrupt_receipt", "retry_chain",
+                                  "wrong_key", "later_budget_event", "no_prior_cap", "later_challenge", "too_old"))
+def test_reviewed_retry_proves_budget_and_no_submission(tmp_path, monkeypatch, case):
+    from types import SimpleNamespace
+    from cardscanr_market_engine import continuous_safety, live_navigation_attempt, navigation_runtime_context
+    from cardscanr_market_engine import supabase_env_loader
+
+    monkeypatch.setattr(supabase_env_loader, "load_supabase_env", lambda: None)
+
+    now = datetime.now(timezone.utc)
+    failed = now - timedelta(hours=5 if case == "too_old" else 1)
+    recorded = failed - timedelta(hours=2)
+    ref = "TEMPORARY_EBAY_SERVER_FAILURE: test"
+    prior = "native-recovery-" + "a" * 64
+    incident = {
+        "incidentId": "original", "market": "AU", "incidentType": "TRANSIENT_EBAY_SORRY",
+        "status": "active", "classification": "TRANSIENT_EBAY", "recordedAt": recorded.isoformat(),
+        "derived": {"availabilityFailureReference": ref, "marketplaceCooldownIncidentId": "original",
+                    "marketplaceCooldownReason": "TRANSIENT_EBAY", "marketplaceCooldownRecordedAt": recorded.isoformat(),
+                    "marketplaceCooldownUntil": (recorded + timedelta(minutes=15)).isoformat()},
+        "evidence": {"failureCategory": "TRANSIENT_EBAY", "providerReportedChallenge": False,
+                     "automaticResumeAllowed": False},
+    }
+    availability = {
+        "state": "PROBE_REQUIRED", "lastOutcome": "probe_finalize_timeout_safe",
+        "confirmedHealthy": False, "probeInFlight": False, "recoveryHealthCount": 0,
+        "nextProbeAt": failed.isoformat(), "lastSorryAt": recorded.isoformat(), "lastFailureReference": ref,
+    }
+    if case == "later_challenge":
+        availability["lastChallengeIncidentId"] = "other"
+    monkeypatch.setattr(recovery, "availability_path", lambda: tmp_path / "availability.json")
+    nav = tmp_path / "nav_context.json"
+    monkeypatch.setattr(navigation_runtime_context, "DEFAULT_CONTEXT_PATH", nav)
+    nav.write_text(json.dumps({
+        "currentAttemptId": prior, "currentPriceKeyId": "wrong" if case == "wrong_key" else "golduck",
+        "currentMarket": "AU", "currentCurrency": "AUD", "currentQuery": None, "preSubmitOnly": False,
+        "recordedAtUtc": (failed - timedelta(seconds=1)).isoformat(),
+    }), encoding="utf-8")
+    receipts = tmp_path / "native_recovery_receipts"
+    receipts.mkdir()
+    path = receipts / ("a" * 64 + ".jsonl")
+    rows = [{"attemptId": prior, "incidentId": "original", "status": status}
+            for status in ("CLAIMED", "PROBE_FAILED_SAFE")]
+    if case == "retry_chain":
+        rows[0]["retryOf"] = "some-other-attempt"
+    path.write_text("X" if case == "corrupt_receipt" else "\n".join(map(json.dumps, rows)), encoding="utf-8")
+    event_dir = tmp_path / "live_nav_attempts"
+    event_dir.mkdir()
+    e = event_dir / (prior + ".SEARCH_SUBMISSION_STARTED.json")
+    monkeypatch.delenv("CARDSCANR_LIVE_NAV_ATTEMPTS_DIR", raising=False)
+    monkeypatch.setattr(live_navigation_attempt, "DEFAULT_EVENTS_DIR", event_dir)
+    monkeypatch.setattr(live_navigation_attempt, "attempts_dir_wsl", lambda: "/fixture")
+    if case == "submission":
+        e.write_text("corrupt still blocks", encoding="utf-8")
+    if case == "partial_submission":
+        e.with_suffix(e.suffix + ".tmp.1").touch()
+    stamps = [failed - timedelta(hours=2)] * (59 if case == "no_prior_cap" else 60)
+    if case == "later_budget_event":
+        stamps.append(failed)
+    budget = SimpleNamespace(submissions=stamps, max_submissions_per_day=60,
+                             max_submissions_per_hour=20, ledger_initialized=True, fail_closed=False)
+    monkeypatch.setattr(continuous_safety.ContinuousSafetyBudget, "from_env", lambda: budget)
+    assert recovery._matches_unsubmitted_budget_retry(
+        prior, incident, "original", "golduck", availability, now=now,
+    ) is (case == "valid")
+
+def test_retry_still_requires_fresh_owner_review_and_respects_budget(reviewed_state, monkeypatch):
+    path, review = reviewed_state
+    review["retryOf"] = "native-recovery-" + "a" * 64
+    review["browserIdentity"] = {"pid": 1, "sessionId": 1, "targetId": "page", "browserId": "browser"}
+    path.write_text(json.dumps(review), encoding="utf-8")
+    verified = []
+    monkeypatch.setattr(recovery, "_matches_unsubmitted_budget_retry", lambda *_a, **_kw: True)
+    monkeypatch.setattr(recovery, "_assert_reviewed_browser", lambda *args: verified.append(args))
+    monkeypatch.setattr(recovery, "_recovery_budget_block", lambda: "DAILY_SUBMISSION_CEILING")
+    with pytest.raises(RuntimeError, match="OWNER_APPROVAL_REQUIRED"):
+        recovery.run_native_recovery(path, "")
+    assert recovery.run_native_recovery(path, recovery.APPROVAL) == {
+        "status": "PROBE_DEFERRED_BUDGET", "reason": "DAILY_SUBMISSION_CEILING",
+    }
+    assert len(verified) == 1
+    assert not (path.parent / "native_recovery_receipts").exists()
