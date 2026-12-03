@@ -56,7 +56,26 @@ class CaptureProcessHardDeadlineTests(unittest.TestCase):
         sold = capture_process_result_to_sold_page(result, x11_sold_state_verified=True)
         self.assertFalse(sold.success)
         self.assertEqual(sold.failure_class, CDP_CAPTURE_PROCESS_TIMEOUT)
+        self.assertEqual(sold.diagnostics["captureProcess"]["lastCapturePhase"], hang_at)
         return elapsed
+
+    def test_calls_share_one_remaining_capture_budget(self) -> None:
+        from unittest.mock import patch
+        from cardscanr_market_engine.providers.post_sold_capture_worker import _capture_call_timeout
+
+        with patch("cardscanr_market_engine.providers.post_sold_capture_worker.time.monotonic",
+                   side_effect=[100.0, 105.0, 106.99]):
+            self.assertEqual(_capture_call_timeout(107.0, 4.0), 4.0)
+            self.assertEqual(_capture_call_timeout(107.0, 4.0), 2.0)
+            with self.assertRaisesRegex(TimeoutError, "capture_soft_deadline_exhausted"):
+                _capture_call_timeout(107.0, 4.0)
+
+    def test_last_phase_only_accepts_known_labels(self) -> None:
+        from cardscanr_market_engine.providers.post_sold_capture_process import _last_capture_phase
+
+        self.assertEqual(_last_capture_phase(b"CARDSCANR_CAPTURE_PHASE=readiness\n"
+                                             b"CARDSCANR_CAPTURE_PHASE=untrusted text\n"), "readiness")
+        self.assertIsNone(_last_capture_phase(b"CARDSCANR_CAPTURE_PHASE=untrusted text\n"))
 
     def test_hang_before_connect(self) -> None:
         elapsed = self._assert_timeout_clean("before_connect")

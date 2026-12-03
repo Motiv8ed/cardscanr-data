@@ -88,6 +88,18 @@ def _maybe_hang(stage: str) -> None:
             time.sleep(60)
 
 
+def _capture_phase(phase: str) -> None:
+    # A fixed phase label only. Never log URLs, page content, or account data.
+    print(f"CARDSCANR_CAPTURE_PHASE={phase}", file=sys.stderr, flush=True)
+
+
+def _capture_call_timeout(deadline: float, ceiling: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.05:
+        raise TimeoutError("capture_soft_deadline_exhausted")
+    return min(ceiling, remaining)
+
+
 def _write_protocol_line(payload: dict[str, Any]) -> None:
     """Emit compact ASCII-safe JSON metadata as UTF-8 bytes on stdout.
 
@@ -183,6 +195,7 @@ def _emit(payload: dict[str, Any], *, artifact_path: str | None = None) -> int:
     try:
         has_document = bool(html is not None and str(html))
         if has_document:
+            _capture_phase("persist_artifacts")
             auth_html = resolve_authoritative_capture_html_path(
                 job_id=slim.get("job_id"),
                 attempt_id=slim.get("attempt_id"),
@@ -334,6 +347,13 @@ def run_capture(args: argparse.Namespace) -> int:
     expected_origin = str(args.expected_origin or "ebay.com.au")
     max_results = int(args.max_results or 60)
     socket_timeout = float(args.socket_timeout or 4.0)
+    # Independent CDP calls draw from one clock, leaving time to write evidence
+    # and exit before the parent enforces its unchanged hard deadline.
+    budget = float(getattr(args, "deadline_seconds", 15.0))
+    deadline = started + max(0.1, budget - min(4.0, budget * 0.25))
+
+    def remaining(ceiling: float) -> float:
+        return _capture_call_timeout(deadline, ceiling)
 
     if _hang_point() == "crash":
         os._exit(99)
@@ -355,12 +375,14 @@ def run_capture(args: argparse.Namespace) -> int:
         "body",
         "html",
     }:
+        _capture_phase(_hang_point())
         _maybe_hang(_hang_point())
 
+    _capture_phase("before_connect")
     _maybe_hang("before_connect")
 
     try:
-        ver, ver_ms = version_info(cdp_base, timeout=min(2.0, socket_timeout))
+        ver, ver_ms = version_info(cdp_base, timeout=remaining(min(2.0, socket_timeout)))
     except Exception as exc:
         return _fail(
             CDP_ENDPOINT_UNAVAILABLE,
@@ -368,10 +390,11 @@ def run_capture(args: argparse.Namespace) -> int:
             error=f"{type(exc).__name__}:{exc}",
         )
 
+    _capture_phase("connect")
     _maybe_hang("connect")
 
     try:
-        targets, list_ms = list_page_targets(cdp_base, timeout=min(2.0, socket_timeout))
+        targets, list_ms = list_page_targets(cdp_base, timeout=remaining(min(2.0, socket_timeout)))
     except Exception as exc:
         return _fail(
             CDP_CONNECT_FAILURE,
@@ -380,6 +403,7 @@ def run_capture(args: argparse.Namespace) -> int:
             versionLatencyMs=round(ver_ms, 3),
         )
 
+    _capture_phase("enumerate")
     _maybe_hang("enumerate")
 
     chosen, fail_cls, scored = select_sold_page_target(
@@ -457,15 +481,16 @@ def run_capture(args: argparse.Namespace) -> int:
     methods: dict[str, Any] = {}
     session: DirectCdpSession | None = None
     try:
-        session = DirectCdpSession(ws_url, timeout=socket_timeout)
-        session.call("Runtime.enable", timeout=socket_timeout)
+        _capture_phase("attach")
+        session = DirectCdpSession(ws_url, timeout=remaining(socket_timeout))
 
+        _capture_phase("readiness")
         _maybe_hang("readiness")
         readiness_raw: dict[str, Any] = {}
         readiness: dict[str, Any] = {}
         # Large documents (multi-MB HTML) can briefly report about:blank after attach.
         for _attempt in range(8):
-            readiness_raw = session.evaluate(f"({READINESS_JS})()", timeout=socket_timeout)
+            readiness_raw = session.evaluate(f"({READINESS_JS})()", timeout=remaining(socket_timeout))
             if not isinstance(readiness_raw, dict):
                 readiness_raw = {}
             readiness = assess_document_readiness(readiness_raw)
@@ -473,7 +498,7 @@ def run_capture(args: argparse.Namespace) -> int:
             frame_url = str(readiness_raw.get("frameUrl") or "")
             if frame_url and frame_url not in {"about:blank", "about:blank#blocked"}:
                 break
-            time.sleep(0.35)
+            time.sleep(remaining(0.35))
 
         live_url = str(readiness_raw.get("frameUrl") or chosen.url or "")
         if live_url in {"about:blank", "about:blank#blocked", ""}:
@@ -493,11 +518,12 @@ def run_capture(args: argparse.Namespace) -> int:
         html = ""
         capture_method = None
 
+        _capture_phase("body")
         _maybe_hang("body")
         methods["evaluate_inner_text"] = {"attempted": True}
         try:
             body_text = str(
-                session.evaluate("(document.body && document.body.innerText) || ''", timeout=socket_timeout) or ""
+                session.evaluate("(document.body && document.body.innerText) || ''", timeout=remaining(socket_timeout)) or ""
             )
             methods["evaluate_inner_text"]["length"] = len(body_text)
             if body_text.strip():
@@ -506,13 +532,14 @@ def run_capture(args: argparse.Namespace) -> int:
             methods["evaluate_inner_text"]["error"] = f"{type(exc).__name__}:{exc}"
             methods["evaluate_inner_text"]["length"] = 0
 
+        _capture_phase("html")
         _maybe_hang("html")
         methods["evaluate_outer_html"] = {"attempted": True}
         try:
             html = str(
                 session.evaluate(
                     "(document.documentElement && document.documentElement.outerHTML) || ''",
-                    timeout=min(8.0, max(socket_timeout, 5.0)),
+                    timeout=remaining(min(8.0, max(socket_timeout, 5.0))),
                 )
                 or ""
             )
@@ -559,21 +586,23 @@ def run_capture(args: argparse.Namespace) -> int:
             )
 
         # Listing provenance via DOM evaluate (preferred) + HTML regex fallback.
+        _capture_phase("candidates")
         candidates: list[dict[str, Any]] = []
         try:
             raw_cands = session.evaluate_function(
                 COLLECT_CANDIDATES_JS,
                 {"maxResults": max_results},
-                timeout=min(8.0, max(socket_timeout, 5.0)),
+                timeout=remaining(min(8.0, max(socket_timeout, 5.0))),
             )
             if isinstance(raw_cands, list):
                 candidates = [c for c in raw_cands if isinstance(c, dict)]
         except Exception as exc:
             diagnostics["candidateExtractError"] = f"{type(exc).__name__}:{exc}"
 
+        _capture_phase("provenance")
         itm_meta: dict[str, Any]
         try:
-            itm_meta = session.evaluate(f"({ITM_HREF_COUNT_JS})()", timeout=socket_timeout) or {}
+            itm_meta = session.evaluate(f"({ITM_HREF_COUNT_JS})()", timeout=remaining(socket_timeout)) or {}
             if not isinstance(itm_meta, dict):
                 itm_meta = {}
         except Exception:
@@ -586,14 +615,14 @@ def run_capture(args: argparse.Namespace) -> int:
 
         title = chosen.title
         try:
-            title = str(session.evaluate("document.title || ''", timeout=2.0) or title)
+            title = str(session.evaluate("document.title || ''", timeout=remaining(2.0)) or title)
         except Exception:
             pass
 
         # Read-only challenge UI visibility probe (never clicks / solves CAPTCHA).
         challenge_ui: dict[str, Any] = {}
         try:
-            challenge_raw = session.evaluate(f"({CHALLENGE_UI_JS})()", timeout=min(3.0, socket_timeout))
+            challenge_raw = session.evaluate(f"({CHALLENGE_UI_JS})()", timeout=remaining(min(3.0, socket_timeout)))
             if isinstance(challenge_raw, dict):
                 challenge_ui = challenge_raw
         except Exception as exc:
@@ -674,7 +703,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expected-origin", default="ebay.com.au")
     ap.add_argument("--max-results", type=int, default=60)
     ap.add_argument("--socket-timeout", type=float, default=4.0)
-    ap.add_argument("--deadline-seconds", type=float, default=15.0, help="Informational; parent enforces kill.")
+    ap.add_argument("--deadline-seconds", type=float, default=15.0, help="Shared capture budget; the parent also enforces a hard kill.")
     ap.add_argument(
         "--artifact-path",
         default="",
@@ -682,12 +711,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = ap.parse_args(argv)
 
-    # Soft self-budget: exit before parent kill when possible.
-    soft = max(1.0, float(args.deadline_seconds) - 0.5)
-
     result_code = 1
     try:
-        # Soft deadline via alarm isn't portable on Windows; parent hard-kills.
+        # The worker shares a soft budget across calls; the parent still hard-kills.
         result_code = run_capture(args)
     except UnicodeEncodeError as exc:
         result_code = _fail(

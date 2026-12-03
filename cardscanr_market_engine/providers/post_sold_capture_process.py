@@ -36,6 +36,20 @@ DEFAULT_CAPTURE_DEADLINE_SECONDS = 25.0
 MAX_CAPTURE_DEADLINE_SECONDS = 30.0
 DEFAULT_GRACE_SECONDS = 1.0
 DEFAULT_POST_SOLD_FINALIZE_SECONDS = 40.0
+_CAPTURE_PHASES = frozenset({
+    "before_connect", "connect", "enumerate", "attach", "readiness", "body",
+    "html", "candidates", "provenance", "persist_artifacts",
+})
+_CAPTURE_PHASE_PREFIX = b"CARDSCANR_CAPTURE_PHASE="
+
+
+def _last_capture_phase(stderr: bytes | None) -> str | None:
+    for line in reversed((stderr or b"").splitlines()):
+        if line.startswith(_CAPTURE_PHASE_PREFIX):
+            value = line[len(_CAPTURE_PHASE_PREFIX):].decode("ascii", errors="ignore")
+            if value in _CAPTURE_PHASES:
+                return value
+    return None
 
 
 def capture_deadline_seconds(default: float = DEFAULT_CAPTURE_DEADLINE_SECONDS) -> float:
@@ -240,12 +254,12 @@ def run_capture_worker_process(
     killed = False
     try:
         stdout_b, stderr_b = proc.communicate(timeout=budget)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         killed = _terminate_process(proc, grace_seconds=grace_seconds)
         try:
             stdout_b, stderr_b = proc.communicate(timeout=max(1.0, grace_seconds + 1.0))
         except Exception:
-            stdout_b, stderr_b = b"", b""
+            stdout_b, stderr_b = exc.output or b"", exc.stderr or b""
         # Drain may still leave zombies briefly; force tree kill again.
         if proc.poll() is None:
             _kill_process_tree(pid)
@@ -259,6 +273,7 @@ def run_capture_worker_process(
                 "status": CDP_CAPTURE_PROCESS_TIMEOUT,
                 "elapsed_ms": elapsed_ms,
                 "deadline_seconds": budget,
+                "lastCapturePhase": _last_capture_phase(stderr_b),
                 "killed": killed,
             },
             elapsed_ms=elapsed_ms,
@@ -429,6 +444,7 @@ def capture_process_result_to_sold_page(
                 "killed": result.killed,
                 "orphanCountAfter": result.orphan_count_after,
                 "elapsedMs": result.elapsed_ms,
+                "lastCapturePhase": payload.get("lastCapturePhase"),
             },
             "readiness": payload.get("readiness"),
             "methods": payload.get("methods"),
