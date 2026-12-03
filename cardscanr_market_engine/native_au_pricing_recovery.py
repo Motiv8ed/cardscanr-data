@@ -6,6 +6,7 @@ import json
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import re
 import subprocess
 from urllib.parse import urlsplit
 
@@ -128,6 +129,16 @@ def _assert_reviewed_browser(expected: dict, expires: datetime) -> None:
 class _NoAdditionalSubmission:
     def budget_exhausted(self):
         return "OWNER_RECOVERY_LIMIT_ONE"
+
+
+def _recovery_budget_block() -> str | None:
+    """Inspect the current limits without reserving a submission."""
+    from .continuous_safety import ContinuousSafetyBudget
+    from .supabase_env_loader import load_supabase_env
+
+    load_supabase_env()
+    budget = ContinuousSafetyBudget.from_env()
+    return budget.transient_hard_stop() or budget.budget_exhausted()
 
 
 def _fetch(price_key_id: str, attempt_id: str):
@@ -259,6 +270,78 @@ def _matches_expired_transient_incident(
     )
 
 
+def _matches_unsubmitted_budget_retry(
+    prior: object, incident: dict, incident_id: str, price_key: str, availability: dict, *, now: datetime,
+) -> bool:
+    """A fresh review may retry an expired outage only after a proven local budget stop."""
+    from .continuous_safety import ContinuousSafetyBudget
+    from .live_navigation_attempt import DEFAULT_EVENTS_DIR, event_path, lookup_search_submission_event
+    from .navigation_runtime_context import DEFAULT_CONTEXT_PATH
+    from .supabase_env_loader import load_supabase_env
+
+    if (
+        not isinstance(prior, str)
+        or not re.fullmatch(r"native-recovery-[0-9a-f]{64}", prior)
+        or availability.get("lastOutcome") != "probe_finalize_timeout_safe"
+        or availability.get("probeInFlight") is not False
+        or availability.get("confirmedHealthy") is not False
+        or availability.get("recoveryHealthCount") != 0
+    ):
+        return False
+    if not _matches_expired_transient_incident(
+        incident, incident_id, {**availability, "lastOutcome": "cooldown_expired_probe_required"}, now=now,
+    ):
+        return False
+    try:
+        prior_receipt = availability_path().parent / "native_recovery_receipts" / (
+            prior.removeprefix("native-recovery-") + ".jsonl"
+        )
+        _sha(prior_receipt)
+        _sha(DEFAULT_CONTEXT_PATH)
+        events = [json.loads(line) for line in prior_receipt.read_text(encoding="utf-8").splitlines()]
+        # Exact legacy receipt shape: a retry receipt has its own retryOf and cannot chain.
+        if events != [
+            {"attemptId": prior, "incidentId": incident_id, "status": status}
+            for status in ("CLAIMED", "PROBE_FAILED_SAFE")
+        ]:
+            return False
+        context = json.loads(DEFAULT_CONTEXT_PATH.read_text(encoding="utf-8"))
+        if (
+            context.get("currentAttemptId") != prior or context.get("currentPriceKeyId") != price_key
+            or context.get("currentMarket") != "AU" or context.get("currentCurrency") != "AUD"
+            or context.get("currentQuery") is not None or context.get("preSubmitOnly") is not False
+        ):
+            return False
+        saved = parse_utc(context.get("recordedAtUtc"))
+        finalized = parse_utc(availability.get("nextProbeAt"))
+        if not saved or not finalized or not saved <= finalized <= now:
+            return False
+        if finalized - saved > timedelta(seconds=30) or now - finalized > timedelta(hours=4):
+            return False
+        submission_path = event_path(prior)
+        if (
+            submission_path.parent != DEFAULT_EVENTS_DIR.resolve()
+            or submission_path.is_symlink() or submission_path.exists()
+            or any(submission_path.parent.glob(submission_path.name + ".tmp.*"))
+        ):
+            return False
+        if lookup_search_submission_event(prior).get("rejectionReasons") != ["event_file_missing"]:
+            return False
+        load_supabase_env()
+        budget = ContinuousSafetyBudget.from_env()
+        if not budget.ledger_initialized or budget.fail_closed:
+            return False
+        # Use retained budget timestamps from the prior failure, not current quota.
+        # Reserving a new submission during that run would leave a timestamp here.
+        if any(t >= saved for t in budget.submissions):
+            return False
+        daily = sum(finalized - timedelta(days=1) <= t < saved for t in budget.submissions)
+        hourly = sum(finalized - timedelta(hours=1) <= t < saved for t in budget.submissions)
+        return daily >= budget.max_submissions_per_day or hourly >= budget.max_submissions_per_hour
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
 def run_native_recovery(review_file: Path | None, approval: str) -> dict:
     if approval != APPROVAL or review_file is None:
         raise RuntimeError("OWNER_APPROVAL_REQUIRED")
@@ -271,6 +354,7 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
     now = _now()
     price_key = review.get("priceKeyId")
     incident_id = review.get("incidentId")
+    retry_of = review.get("retryOf")
     if (review.get("schema") != "cardscanr-owner-native-au-probe-v1"
             or review.get("release") != _release()
             or not expires or not now < expires <= now + timedelta(minutes=30)
@@ -291,8 +375,13 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
     # the existing hold; it cannot authorize a challenge/cooldown bypass.
     local_only = (availability.get("lastOutcome") == "local_runtime_recovery_probe_required"
                   and local_digest is not None and incident_id == "local-runtime-hold")
+    incident = get_incident(incident_id) or {}
+    if retry_of is not None and not (
+        local_digest is None
+        and _matches_unsubmitted_budget_retry(retry_of, incident, incident_id, price_key, availability, now=now)
+    ):
+        raise RuntimeError("REVIEWED_RETRY_NOT_PROVEN_UNSUBMITTED")
     if not local_only:
-        incident = get_incident(incident_id) or {}
         reconciled_challenge = (
             incident.get("market") == "AU" and incident.get("incidentType") == "CHALLENGE"
             and incident.get("status") in {"resolved", "invalidated"}
@@ -301,7 +390,7 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
             local_digest is None
             and _matches_expired_transient_incident(incident, incident_id, availability, now=now)
         )
-        if not reconciled_challenge and not expired_transient:
+        if not reconciled_challenge and not expired_transient and retry_of is None:
             raise RuntimeError("REVIEWED_INCIDENT_NOT_RECONCILED")
     if (not gate.allowed or gate.availability_state != "PROBE_REQUIRED" or gate.probe_in_flight
             or availability.get("lastOutcome") not in REVIEW_OUTCOMES):
@@ -312,6 +401,19 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
     _assert_reviewed_browser(browser, expires)
     if _reviewed_state() != reviewed or hold_digest(local_hold_path) != local_digest:
         raise RuntimeError("OWNER_REVIEW_STATE_CHANGED")
+
+    # An expected budget wait must not consume review evidence or change the gate.
+    # The existing atomic reservation still controls concurrent admission in _fetch.
+    budget_block = _recovery_budget_block()
+    if budget_block:
+        return {"status": "PROBE_DEFERRED_BUDGET", "reason": budget_block}
+    if _reviewed_state() != reviewed or hold_digest(local_hold_path) != local_digest:
+        raise RuntimeError("OWNER_REVIEW_STATE_CHANGED")
+
+    if retry_of is not None and not _matches_unsubmitted_budget_retry(
+        retry_of, incident, incident_id, price_key, availability, now=_now(),
+    ):
+        raise RuntimeError("REVIEWED_RETRY_NOT_PROVEN_UNSUBMITTED")
 
     # Claim one immutable receipt for this reviewed state before changing the gate.
     identity = hashlib.sha256(json.dumps(reviewed, sort_keys=True).encode()).hexdigest()
@@ -329,7 +431,7 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
             stream.flush()
             os.fsync(stream.fileno())
 
-        write("CLAIMED")
+        write("CLAIMED", {"retryOf": retry_of} if retry_of is not None else None)
         started = begin_probe(market="AU", expected_updated_at=availability["updatedAtUtc"]).to_dict()["updatedAtUtc"]
         from .providers.desktop_win32_ebay_nav import recovery_browser_scope
 
