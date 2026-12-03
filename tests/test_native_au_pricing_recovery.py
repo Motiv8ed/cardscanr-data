@@ -651,6 +651,10 @@ def test_reviewed_replacement_proves_prior_marker_without_replaying_it(tmp_path,
         old, incident, cid, "golduck" if case == "same_key" else "another-card", availability, now=now,
     )
     assert actual == (fp if case in {"valid", "prior_budget_retry"} else None)
+    historical = recovery._obscured_submit_prior_card(
+        old, incident, cid, "another-card", availability, now=now, historical_only=True,
+    )
+    assert historical == (fp if case == "expired" else None)
     if case != "no_marker":
         assert path.exists()
 
@@ -698,3 +702,36 @@ def test_replacement_dispatches_once_with_distinct_card_and_retains_provenance(r
     with pytest.raises(RuntimeError, match="OWNER_REVIEW_STATE_CHANGED"):
         recovery.run_native_recovery(path, recovery.APPROVAL)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("case", ["normal", "old", "wrong_page", "body_without_sales", "changed", "challenge"])
+def test_fresh_recovery_reads_current_sold_document_only(monkeypatch, case):
+    from cardscanr_market_engine.providers import desktop_win32_ebay_nav as nav, post_sold_capture_cdp as cdp
+    now = datetime.now(timezone.utc)
+    page = {"url": "https://www.ebay.com.au/sch/i.html?_nkw=Charmander&LH_Sold=1&LH_Complete=1",
+            "title": "Normal auction search", "body": "Sold 10 Nov 2026\nSold 11 Nov 2026", "challengeUi": {}}
+    if case == "wrong_page":
+        page["url"] = page["url"].replace("LH_Sold=1", "LH_Sold=0")
+    if case == "body_without_sales":
+        page["body"] = "Sold items\nEnabled"
+    if case == "challenge":
+        page["title"] = "Security Measure"
+        page["challengeUi"] = {"visibleChallengeWidget": True}
+    class Socket:
+        def __init__(self, *a, **k): pass
+        def evaluate(self, expression, **kwargs):
+            assert "performance.timeOrigin" in expression
+            return {"url": page["url"] if case != "changed" else "changed",
+                    "origin": (now-timedelta(minutes=11 if case == "old" else 1)).timestamp()*1000}
+        def close(self): pass
+    monkeypatch.setattr(nav,"_read",lambda target:(target,page))
+    monkeypatch.setattr(nav,"_page_socket",lambda target:(target,"fixture"))
+    monkeypatch.setattr(cdp,"DirectCdpSession",Socket)
+    monkeypatch.setattr(recovery,"_assert_reviewed_browser",lambda *_:None)
+    monkeypatch.setattr(recovery,"_verify_browser",lambda *_:None)
+    monkeypatch.setattr(recovery,"_now",lambda:now)
+    if case=="normal":
+        assert len(recovery.fresh_sold_page_evidence({"targetId":"fixture"},now)["urlSha256"])==64
+    else:
+        with pytest.raises(RuntimeError):
+            recovery.fresh_sold_page_evidence({"targetId":"fixture"},now)

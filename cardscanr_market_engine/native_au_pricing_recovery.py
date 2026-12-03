@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
 import subprocess
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from .control_plane_incidents import INCIDENT_TYPE_TRANSIENT_EBAY, get_incident, incidents_path
 from .ebay_availability import (
@@ -349,6 +349,7 @@ def _matches_unsubmitted_budget_retry(
 
 def _obscured_submit_prior_card(
     prior: object, incident: dict, incident_id: str, price_key: str, availability: dict, *, now: datetime,
+    historical_only: bool = False,
 ) -> str | None:
     # A marked attempt is never replayable. Owner review may pick one different
     # card to test a repaired local UI during the same, already-expired outage.
@@ -414,12 +415,51 @@ def _obscured_submit_prior_card(
         finalized = parse_utc(availability.get("nextProbeAt"))
         if (
             not started or not marked or not finalized or not started <= marked <= finalized <= now
-            or finalized - started > timedelta(minutes=3) or now - finalized > timedelta(hours=4)
+            or finalized - started > timedelta(minutes=3)
         ):
+            return None
+        age = now - finalized
+        if historical_only:
+            # This record only prevents replay; it is not proof of present access.
+            if not timedelta(hours=4) < age <= timedelta(hours=24):
+                return None
+        elif age > timedelta(hours=4):
             return None
         return fingerprint
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         return None
+
+
+def fresh_sold_page_evidence(expected: dict, expires: datetime) -> dict:
+    """Read-only evidence for a newly navigated normal AU sold page, not a recovery lookup."""
+    from .providers.desktop_win32_ebay_nav import _check_page, _page_socket, _read
+    from .providers.ebay_browser_provider import verify_sold_result_state
+    from .providers.post_sold_capture_cdp import DirectCdpSession
+
+    _assert_reviewed_browser(expected, expires)
+    target, page = _read(expected["targetId"])
+    _check_page(page)
+    url = urlsplit(page["url"])
+    q = parse_qs(url.query)
+    if not (url.scheme == "https" and url.netloc == "www.ebay.com.au" and url.path.startswith("/sch/")
+            and q.get("LH_Sold") == ["1"] and q.get("LH_Complete") == ["1"]
+            and len(q.get("_nkw", [])) == 1):
+        raise RuntimeError("FRESH_AU_SOLD_PAGE_REQUIRED")
+    sold = verify_sold_result_state(url=page["url"], title=page["title"], body_text=page["body"])
+    if not sold.get("SOLD_STATE_VERIFIED") or sold.get("soldDateLines", 0) < 2:
+        raise RuntimeError("FRESH_AU_SOLD_EVIDENCE_REQUIRED")
+    _, socket = _page_socket(target)
+    session = DirectCdpSession(socket, timeout=4, suppress_origin=True)
+    try:
+        doc = session.evaluate("({url:location.href, origin:performance.timeOrigin})", timeout=4)
+    finally:
+        session.close()
+    origin = doc.get("origin") if isinstance(doc, dict) else None
+    if (not isinstance(origin, (int, float)) or isinstance(origin, bool)
+            or doc.get("url") != page["url"] or not 0 <= _now().timestamp()*1000-origin <= 600_000):
+        raise RuntimeError("FRESH_AU_SOLD_PAGE_EXPIRED_OR_CHANGED")
+    _verify_browser(expected, expires, target)
+    return {"urlSha256": hashlib.sha256(page["url"].encode()).hexdigest(), "documentTimeOrigin": origin}
 
 
 def run_native_recovery(review_file: Path | None, approval: str) -> dict:
@@ -436,6 +476,9 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
     incident_id = review.get("incidentId")
     retry_of = review.get("retryOf")
     replacement_for = review.get("replacementFor")
+    fresh_sold = review.get("freshSoldPage")
+    if fresh_sold is not None and replacement_for is None:
+        raise RuntimeError("FRESH_SOLD_WITHOUT_HISTORICAL_ATTEMPT")
     if (review.get("schema") != "cardscanr-owner-native-au-probe-v1"
             or review.get("release") != _release()
             or not expires or not now < expires <= now + timedelta(minutes=30)
@@ -463,6 +506,7 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
             raise RuntimeError("REVIEWED_REPLACEMENT_CONFLICT")
         different_from = _obscured_submit_prior_card(
             replacement_for, incident, incident_id, price_key, availability, now=now,
+            historical_only=fresh_sold is not None,
         )
         if different_from is None:
             raise RuntimeError("REVIEWED_REPLACEMENT_NOT_PROVEN")
@@ -489,6 +533,8 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
     if not isinstance(browser, dict) or set(browser) != {"pid", "sessionId", "targetId", "browserId"}:
         raise RuntimeError("OWNER_REVIEW_BROWSER_IDENTITY_REQUIRED")
     _assert_reviewed_browser(browser, expires)
+    if fresh_sold is not None and fresh_sold_page_evidence(browser, expires) != fresh_sold:
+        raise RuntimeError("FRESH_AU_SOLD_PAGE_EXPIRED_OR_CHANGED")
     if _reviewed_state() != reviewed or hold_digest(local_hold_path) != local_digest:
         raise RuntimeError("OWNER_REVIEW_STATE_CHANGED")
 
@@ -507,6 +553,7 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
 
     if replacement_for is not None and _obscured_submit_prior_card(
         replacement_for, incident, incident_id, price_key, availability, now=_now(),
+        historical_only=fresh_sold is not None,
     ) != different_from:
         raise RuntimeError("REVIEWED_REPLACEMENT_NOT_PROVEN")
 
@@ -529,6 +576,8 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
         provenance = {"retryOf": retry_of} if retry_of is not None else None
         if replacement_for is not None:
             provenance = {"replacementFor": replacement_for}
+            if fresh_sold is not None:
+                provenance["freshSoldPageVerified"] = True
         write("CLAIMED", provenance)
         started = begin_probe(market="AU", expected_updated_at=availability["updatedAtUtc"]).to_dict()["updatedAtUtc"]
         from .providers.desktop_win32_ebay_nav import recovery_browser_scope
