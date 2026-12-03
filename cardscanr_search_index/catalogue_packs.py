@@ -10,6 +10,7 @@ import json
 import shutil
 import sqlite3
 import zlib
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +22,14 @@ PACK_SCHEMA_VERSION = "2.2.0"
 PACK_MANIFEST_SCHEMA_VERSION = "1.0.0"
 MAX_PUBLIC_PACK_BYTES = 512 * 1024 * 1024
 DEFAULT_AU_PACKS = ("core", "en", "sealed-products")
+
+# Optional fast collector lookup contract shared with the app. These indexes
+# change neither the row/index schema version nor lookup comparison semantics.
+COLLECTOR_LOOKUP_INDEXES = (
+    ("idx_cards_lang_raw_collector_nocase", "collector_number"),
+    ("idx_cards_lang_norm_collector_nocase", "normalized_collector_number"),
+    ("idx_cards_lang_printed_collector_nocase", "printed_collector_number"),
+)
 
 LANGUAGE_PACKS: tuple[tuple[str, tuple[str, ...], str], ...] = (
     ("en", ("en",), "English card catalogue"),
@@ -94,7 +103,7 @@ def _table_columns(connection: sqlite3.Connection, table: str) -> list[str]:
 
 
 def _load_base_schema(source_db: Path) -> tuple[list[str], list[str]]:
-    with _connect(source_db, read_only=True) as source:
+    with closing(_connect(source_db, read_only=True)) as source:
         schema_sql = [
             str(row[0])
             for row in source.execute(
@@ -107,16 +116,20 @@ def _load_base_schema(source_db: Path) -> tuple[list[str], list[str]]:
                 BASE_TABLES,
             )
         ]
+        # Do not inherit the optional trio, even when rebuilding from an
+        # indexed language pack. Only opted-in language outputs get fresh indexes.
+        collector_index_names = {name for name, _ in COLLECTOR_LOOKUP_INDEXES}
         index_sql = [
-            str(row[0])
-            for row in source.execute(
+            str(sql)
+            for name, sql in source.execute(
                 """
-                SELECT sql FROM sqlite_master
+                SELECT name, sql FROM sqlite_master
                 WHERE type='index' AND sql IS NOT NULL
                   AND tbl_name IN ('sets','cards','card_aliases','sealed_products','sealed_product_contents')
                 ORDER BY name
                 """
             )
+            if name not in collector_index_names
         ]
     return schema_sql, index_sql
 
@@ -266,7 +279,7 @@ def _finalize_pack(
     sizes = gzip_file(final_sqlite, gzip_path)
     raw_sha = sha256_file(final_sqlite)
     gzip_sha = sha256_file(gzip_path)
-    with _connect(final_sqlite, read_only=True) as connection:
+    with closing(_connect(final_sqlite, read_only=True)) as connection:
         cards = int(connection.execute("SELECT COUNT(*) FROM cards").fetchone()[0])
         products = int(connection.execute("SELECT COUNT(*) FROM sealed_products").fetchone()[0])
         fts_bytes = _fts_bytes(connection, "cards_fts") + _fts_bytes(connection, "sealed_products_fts")
@@ -352,6 +365,7 @@ def build_language_pack(
     pack_id: str,
     languages: Sequence[str],
     description: str,
+    collector_lookup_indexes: bool = False,
 ) -> PackBuildResult:
     tmp = work_dir / f"{pack_id}.sqlite.tmp"
     placeholders = ",".join("?" for _ in languages)
@@ -374,6 +388,11 @@ def build_language_pack(
             """,
             tuple(languages),
         )
+        if collector_lookup_indexes:
+            for name, column in COLLECTOR_LOOKUP_INDEXES:
+                dest.execute(
+                    f"CREATE INDEX {name} ON cards(language, {column} COLLATE NOCASE)"
+                )
         fts_count = _rebuild_cards_fts(dest)
         card_count = int(dest.execute("SELECT COUNT(*) FROM cards").fetchone()[0])
         _set_meta(
@@ -487,7 +506,7 @@ def _count_sealed_products(
     source_db: Path,
     languages: Sequence[str] | None = None,
 ) -> int:
-    with _connect(source_db, read_only=True) as connection:
+    with closing(_connect(source_db, read_only=True)) as connection:
         if languages is None:
             return int(connection.execute("SELECT COUNT(*) FROM sealed_products").fetchone()[0])
         placeholders = ",".join("?" for _ in languages)
@@ -535,6 +554,7 @@ def build_all_packs(
     catalogue_release_id: str | None = None,
     languages: Sequence[str] | None = None,
     include_sealed: bool = True,
+    collector_lookup_indexes: bool = False,
 ) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     work_dir = output_dir / "_work"
@@ -561,6 +581,7 @@ def build_all_packs(
                 pack_id=pack_id,
                 languages=pack_languages,
                 description=description,
+                collector_lookup_indexes=collector_lookup_indexes,
             )
         )
     # Omit empty sealed-products packs so they never appear as defaults.
