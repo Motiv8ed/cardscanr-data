@@ -130,6 +130,16 @@ class _NoAdditionalSubmission:
         return "OWNER_RECOVERY_LIMIT_ONE"
 
 
+def _recovery_budget_block() -> str | None:
+    """Inspect the current limits without reserving a submission."""
+    from .continuous_safety import ContinuousSafetyBudget
+    from .supabase_env_loader import load_supabase_env
+
+    load_supabase_env()
+    budget = ContinuousSafetyBudget.from_env()
+    return budget.transient_hard_stop() or budget.budget_exhausted()
+
+
 def _fetch(price_key_id: str, attempt_id: str):
     from .config import MarketEngineConfig, supabase_secret_key_from_env
     from .continuous_safety import ContinuousSafetyBudget
@@ -310,6 +320,14 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
     if not isinstance(browser, dict) or set(browser) != {"pid", "sessionId", "targetId", "browserId"}:
         raise RuntimeError("OWNER_REVIEW_BROWSER_IDENTITY_REQUIRED")
     _assert_reviewed_browser(browser, expires)
+    if _reviewed_state() != reviewed or hold_digest(local_hold_path) != local_digest:
+        raise RuntimeError("OWNER_REVIEW_STATE_CHANGED")
+
+    # An expected budget wait must not consume review evidence or change the gate.
+    # The existing atomic reservation still controls concurrent admission in _fetch.
+    budget_block = _recovery_budget_block()
+    if budget_block:
+        return {"status": "PROBE_DEFERRED_BUDGET", "reason": budget_block}
     if _reviewed_state() != reviewed or hold_digest(local_hold_path) != local_digest:
         raise RuntimeError("OWNER_REVIEW_STATE_CHANGED")
 

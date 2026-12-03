@@ -35,6 +35,7 @@ def reviewed_state(tmp_path, monkeypatch):
     (tmp_path / "ops.json").write_text('{"version":1,"markets":{}}', encoding="utf-8")
     monkeypatch.setattr(recovery, "_assert_windows_runtime_idle", lambda: None)
     monkeypatch.setattr(recovery, "_release", lambda: "fixture-release")
+    monkeypatch.setattr(recovery, "_recovery_budget_block", lambda: None)
     path = tmp_path / "review.json"
     document = {
         "schema": "cardscanr-owner-native-au-probe-v1", "release": "fixture-release",
@@ -44,6 +45,27 @@ def reviewed_state(tmp_path, monkeypatch):
     }
     path.write_text(json.dumps(document), encoding="utf-8")
     return path, document
+
+
+@pytest.mark.parametrize("reason", ["DAILY_SUBMISSION_CEILING", "HOURLY_SUBMISSION_CEILING", "SAFETY_LEDGER_FAIL_CLOSED"])
+def test_budget_wait_does_not_consume_review_or_start_attempt(reviewed_state, monkeypatch, reason):
+    path, review = reviewed_state
+    review["browserIdentity"] = {"pid": 1, "sessionId": 1, "targetId": "page", "browserId": "browser"}
+    path.write_text(json.dumps(review), encoding="utf-8")
+    monkeypatch.setattr(recovery, "_assert_reviewed_browser", lambda *_: None)
+    monkeypatch.setattr(recovery, "_recovery_budget_block", lambda: reason)
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("A budget wait cannot claim the probe or submit a search")
+
+    monkeypatch.setattr(recovery, "begin_probe", unexpected)
+    monkeypatch.setattr(recovery, "_fetch", unexpected)
+    before = recovery._reviewed_state()
+    assert recovery.run_native_recovery(path, recovery.APPROVAL) == {
+        "status": "PROBE_DEFERRED_BUDGET", "reason": reason,
+    }
+    assert recovery._reviewed_state() == before
+    assert not (path.parent / "native_recovery_receipts").exists()
 
 
 def test_recovery_refuses_missing_or_stale_owner_approval(reviewed_state, monkeypatch):
