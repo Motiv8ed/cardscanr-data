@@ -103,6 +103,8 @@ def test_native_windows_worker_launch_recovery_and_hold(tmp_path, monkeypatch):
     try:
         run("workers/owned_daily_price_scheduler.py", "scheduler", "--once", "--dry-run")
         assert calls("scheduler_markets") == ["AU"]
+        # Runtime requires an already-owned browser before a live worker claim.
+        chrome.ensure_browser()
         run("tools/ebay_au_controlled_continuous_owned_daily_rollout.py", "job-1")
         pid = chrome.listener_owner()
         assert pid
@@ -117,19 +119,25 @@ def test_native_windows_worker_launch_recovery_and_hold(tmp_path, monkeypatch):
         assert received[0][0]["event"]["priceKeyId"] == "fixture-key"
         assert calls("capture")[0]["success"] and calls("capture")[0]["pid"]
 
-        run("workers/market_price_worker.py", "job-1", "--once")
-        assert len(received) == 1 and "WINDOWS_SEARCH_ATTEMPT_ALREADY_CONSUMED" in str(calls("failure"))
         run("workers/market_price_worker.py", "job-2", "--max-cycles", "1")
         assert chrome.listener_owner() == pid
         assert len(received) == 2 and len(calls("complete")) == 2
         assert all(mode == "desktop_win32" for mode in calls("mode"))
         assert not calls("legacy_runtime")
 
+        # Replaying an already-submitted attempt must persist a local hold.
+        run("workers/market_price_worker.py", "job-1", "--once")
+        assert len(received) == 2 and "WINDOWS_SEARCH_ATTEMPT_ALREADY_CONSUMED" in str(calls("failure"))
+        hold_path = tmp_path / "reports" / "runtime" / "native_pricing_local_fault_hold.json"
+        assert json.loads(hold_path.read_text(encoding="utf-8"))["requiresReviewedRecovery"] is True
+        run("workers/market_price_worker.py", "held", "--once")
+        assert len(received) == 2 and calls("heartbeat")[-1]["state"] == "local_runtime_hold"
+
         register_incident(market="AU", incident_type="CHALLENGE", classification="CHALLENGE_REQUIRED",
                           path=tmp_path / "incidents.json")
         stopped = run("workers/market_price_worker.py", "blocked", "--max-cycles", "1", expected=2)
         assert "ACTIVE_CHALLENGE" in stopped.stdout
-        assert calls("claim") == ["job-1", "job-1", "job-2"]
+        assert calls("claim") == ["job-1", "job-2", "job-1"]
         assert len(received) == 2 and len(calls("cache")) == 2
     finally:
         try:
