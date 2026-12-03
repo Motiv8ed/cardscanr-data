@@ -47,6 +47,7 @@ class OwnedDailyPacingConfig:
     session_rest_seconds: int = 180
     operating_window_hours: int = 16
     enabled: bool = True
+    modest_healthy_pacing: bool = False
 
     @classmethod
     def from_env(cls) -> "OwnedDailyPacingConfig":
@@ -64,6 +65,7 @@ class OwnedDailyPacingConfig:
             session_rest_seconds=_parse_non_negative_int("OWNED_DAILY_SESSION_REST_SECONDS", 180),
             operating_window_hours=_parse_positive_int("OWNED_DAILY_OPERATING_WINDOW_HOURS", 16),
             enabled=_parse_bool("OWNED_DAILY_PACING_ENABLED", True),
+            modest_healthy_pacing=_parse_bool("OWNED_DAILY_MODEST_HEALTHY_PACING", False),
         )
 
 
@@ -71,6 +73,7 @@ class OwnedDailyPacingConfig:
 class OwnedDailyPacingState:
     consecutive_browser_failures: int = 0
     checks_since_rest: int = 0
+    consecutive_healthy_checks: int = 0
     checks_completed: int = 0
     estimates_updated: int = 0
     estimates_unchanged: int = 0
@@ -138,6 +141,10 @@ class OwnedDailyPacingController:
         # Fresh/noop skips did not hit eBay; do not advance failure streak or session rest.
         if text in {"already_fresh_noop", "owned_daily_fresh_noop"} or text.endswith("_noop"):
             return
+        if text in HEALTHY_CHECK_OUTCOMES or text == NO_PRICE_EVER_FOUND:
+            self.state.consecutive_healthy_checks = min(6, self.state.consecutive_healthy_checks + 1)
+        else:
+            self.state.consecutive_healthy_checks = 0
         if text == UPDATED_FROM_EBAY:
             self.state.estimates_updated += 1
             self.state.consecutive_browser_failures = 0
@@ -209,13 +216,26 @@ class OwnedDailyPacingController:
         else:
             delay = cfg.min_inter_job_delay_seconds
 
+        # Only opt in on the known native healthy profile, never on a custom
+        # cadence, a just-started worker, or the first checks after an error.
+        modest_healthy = (
+            cfg.modest_healthy_pacing
+            and self.state.consecutive_healthy_checks >= 6
+            and self.state.consecutive_browser_failures == 0
+            and (cfg.min_inter_job_delay_seconds, cfg.session_rest_every_n_checks,
+                 cfg.session_rest_seconds) == (90, 3, 180)
+        )
+        if modest_healthy:
+            delay = 75
+
         # Periodic session rest after a small batch of attempts (success or fail).
         if (
             cfg.session_rest_seconds > 0
             and cfg.session_rest_every_n_checks > 0
             and self.state.checks_since_rest >= cfg.session_rest_every_n_checks
         ):
-            delay = max(delay, cfg.session_rest_seconds + cfg.min_inter_job_delay_seconds // 2)
+            rest = 195 if modest_healthy else cfg.session_rest_seconds + cfg.min_inter_job_delay_seconds // 2
+            delay = max(delay, rest)
             self.state.checks_since_rest = 0
 
         self.state.last_delay_seconds = delay
@@ -303,4 +323,5 @@ class OwnedDailyPacingController:
             "utilisation": cap["utilisation"],
             "capacity_status": cap["capacity_status"],
             "pacing_enabled": self.config.enabled,
+            "modest_healthy_pacing": self.config.modest_healthy_pacing,
         }

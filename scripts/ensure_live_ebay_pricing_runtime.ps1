@@ -148,6 +148,8 @@ function Ensure-Worker {
     # Preserve the owner-approved capped trial in canonical source.
     $env:MARKET_WORKER_ENFORCE_SAFETY_BUDGET = "true"
     $env:MARKET_WORKER_MIN_JOB_SPACING_SECONDS = "20"
+    # Keep the capped single-browser trial; only healthy owned-worker waits shorten.
+    $env:OWNED_DAILY_MODEST_HEALTHY_PACING = "true"
     $env:MAX_LIVE_SUBMISSIONS_PER_HOUR = "60"
     $env:MAX_LIVE_SUBMISSIONS_PER_DAY = "300"
     $env:MAX_CONSECUTIVE_TRANSIENT_MARKETPLACE_FAILURES = "3"
