@@ -44,12 +44,29 @@ _CONTROLS = r"""
     };
     const controls = {field, submit: buttons.length === 1 ? buttons[0] : null,
                       sold: sold.length === 1 ? sold[0] : null};
+    // Only the known optional AU app advert, never a login or access dialog.
+    const appPromoClose = () => {
+        if (location.pathname !== '/' || !controls.submit || point(controls.submit)) return null;
+        const dialogs = [...document.querySelectorAll('[role="dialog"].lightbox-dialog')].filter(visible);
+        if (dialogs.length !== 1) return null;
+        const d = dialogs[0];
+        if (d.querySelector('iframe, input, form, [role="alert"]')) return null;
+        const heading = d.querySelector('h1,h2,h3,[role="heading"]');
+        if (heading?.innerText.trim() !== 'Get AU $10.00 off when you purchase in our app!') return null;
+        const r = controls.submit.getBoundingClientRect();
+        if (!d.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))) return null;
+        const buttons = d.querySelectorAll('button.lightbox-dialog__close[aria-label="Close"]');
+        const close = buttons.length === 1 ? buttons[0] : null;
+        return close && !close.disabled && visible(close) && point(close) ? close : null;
+    };
 """
 _CHALLENGE_UI = "(" + CHALLENGE_UI_JS + ")()"
 _STATE = "(() => {" + _CONTROLS + r"""
     return {url: location.href, title: document.title, body: document.body?.innerText.slice(0, 60000) || '',
         field: !!field, query: field?.value, form: field?.form?.action, method: field?.form?.method,
-        submit: !!controls.submit, sold: !!controls.sold, visibility: document.visibilityState, challengeUi: """ + _CHALLENGE_UI + """};
+        submit: !!controls.submit, knownSearchPromo: !!appPromoClose(),
+        submitReachable: !!point(controls.submit), fieldReachable: !!point(field),
+        sold: !!controls.sold, visibility: document.visibilityState, challengeUi: """ + _CHALLENGE_UI + """};
 })()"""
 
 _recovery_guard: ContextVar[Callable[[str | None], None] | None] = ContextVar(
@@ -200,10 +217,11 @@ def _open_home(target: str) -> None:
         session.close()
 
 
-def _activate_control(target: str, state: dict, control: str, *, query: str = "", trace=None) -> None:
+def _activate_control(target: str, state: dict, control: str, *, query: str = "", trace=None,
+                      prepare_only: bool = False) -> None:
     """Send input to one verified Chrome tab, with no Windows cursor or focus APIs."""
-    if control not in {"field", "submit", "sold"}:
-        raise ValueError("Unknown pricing control")
+    if control not in {"field", "submit", "sold", "promo"} or (prepare_only and control != "submit"):
+        raise ValueError("Unknown pricing control or action")
 
     _, socket = _page_socket(target)
     session = DirectCdpSession(socket, timeout=4, suppress_origin=True)
@@ -212,9 +230,19 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
         activation_js = "(args) => {" + _CONTROLS + r"""
                 if (location.href !== args.url) return false;
                 if (!['visible', 'hidden'].includes(document.visibilityState)) return 'unknown_visibility';
+                const challenge = """ + _CHALLENGE_UI + """;
+                if (challenge.visibleChallengeText || challenge.visibleCaptchaFrameCount
+                    || challenge.visibleChallengeWidget) return "challenge";
+                if (args.control === 'promo') {
+                    const close = appPromoClose();
+                    if (!close) return false;
+                    close.click();
+                    return true;
+                }
                 const control = controls[args.control];
                 if (!control || (args.control === 'submit' && field.value !== args.query)) return false;
-                if (!args.verifyOnly) control.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
+                if (!args.verifyOnly && !args.prepareOnly)
+                    control.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
                 const targetPoint = e => {
                     if (!args.verifyOnly) return point(e);
                     if (!e || !visible(e) || !Array.isArray(args.expectedPoint)) return null;
@@ -228,9 +256,7 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
                     field.select();
                     return document.activeElement === field;
                 }
-                const challenge = """ + _CHALLENGE_UI + """;
-                if (challenge.visibleChallengeText || challenge.visibleCaptchaFrameCount
-                    || challenge.visibleChallengeWidget) return "challenge";
+                if (args.prepareOnly) return args.control === 'submit';
                 if (args.control === 'sold') {
                     // Use the rendered link, not a constructed filter URL. Restrict
                     // the click to the same search, origin and browsing context.
@@ -263,7 +289,8 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
                 control.click();
                 return true;
             }"""
-        args = {"url": state["url"], "control": control, "query": state.get("query")}
+        args = {"url": state["url"], "control": control, "query": state.get("query"),
+                "prepareOnly": prepare_only}
         activated = session.evaluate_function(activation_js, args, timeout=4)
         if activated == "unknown_visibility":
             raise RuntimeError("NATIVE_PRICING_TAB_STATE_UNKNOWN")
@@ -405,6 +432,12 @@ def navigate_query_to_sold(
             search["stage"] = "search_form"
             state = _wait(target, _search_form)
             search["searchInputLocated"] = True
+            promo_dismissed = False
+            if state.get("knownSearchPromo") and state["url"] == _HOME:
+                _require_gate(market)
+                _activate_control(target, state, "promo")
+                promo_dismissed = True
+                state = _wait(target, lambda s: _search_form(s) and s.get("fieldReachable"), timeout=5)
             if state.get("query") != query:
                 _activate_control(target, state, "field", query=query)
             state = _wait(target, lambda s: _search_form(s) and s.get("query") == query, timeout=8)
@@ -417,6 +450,19 @@ def navigate_query_to_sold(
             _require_gate(market)
             state = _wait(target, lambda s: _search_form(s) and s.get("query") == query, timeout=8)
             _require_known_tab_state(state)
+            verify_recovery_browser(target)
+            search["stage"] = "submit_preflight"
+            if not promo_dismissed and state.get("knownSearchPromo") and state["url"] == _HOME:
+                _require_gate(market)
+                _activate_control(target, state, "promo")
+                state = _wait(target, lambda s: _search_form(s) and s.get("query") == query
+                              and s.get("submitReachable"), timeout=5)
+            # Check the exact rendered button without clicking. If the UI moves
+            # after this point, the real click still performs the same checks.
+            _activate_control(target, state, "submit", prepare_only=True)
+            if listener_owner() != pid:
+                raise RuntimeError("NATIVE_PRICING_BROWSER_OWNER_CHANGED")
+            _require_gate(market)
             verify_recovery_browser(target)
             event = emit_search_submission_started(
                 attempt_id=attempt_id, price_key_id=price_key_id, query=query, market=market,

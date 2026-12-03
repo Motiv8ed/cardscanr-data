@@ -580,3 +580,121 @@ def test_retry_still_requires_fresh_owner_review_and_respects_budget(reviewed_st
     }
     assert len(verified) == 1
     assert not (path.parent / "native_recovery_receipts").exists()
+
+
+@pytest.mark.parametrize("case", ["valid", "prior_budget_retry", "no_marker", "not_canonical", "same_key",
+                                  "wrong_fingerprint", "new_challenge", "changed_context", "expired",
+                                  "wrong_stage", "replacement_chain"])
+def test_reviewed_replacement_proves_prior_marker_without_replaying_it(tmp_path, monkeypatch, case):
+    from cardscanr_market_engine import live_navigation_attempt as events, navigation_runtime_context
+
+    now = datetime.now(timezone.utc)
+    final = now - timedelta(hours=5 if case == "expired" else 1)
+    old = "native-recovery-" + "a" * 64
+    cid = "ordinary-expired-au-outage"
+    ref = "TEMPORARY_EBAY_SERVER_FAILURE: fixture"
+    sorry = final - timedelta(hours=2)
+    incident = {
+        "incidentId": cid, "market": "AU", "incidentType": "TRANSIENT_EBAY_SORRY",
+        "status": "active", "classification": "TRANSIENT_EBAY", "recordedAt": sorry.isoformat(),
+        "derived": {"availabilityFailureReference": ref, "marketplaceCooldownIncidentId": cid,
+                    "marketplaceCooldownReason": "TRANSIENT_EBAY", "marketplaceCooldownRecordedAt": sorry.isoformat(),
+                    "marketplaceCooldownUntil": (sorry + timedelta(hours=1)).isoformat()},
+        "evidence": {"failureCategory": "TRANSIENT_EBAY", "providerReportedChallenge": False,
+                     "automaticResumeAllowed": False},
+    }
+    availability = {
+        "state": "PROBE_REQUIRED", "lastOutcome": "probe_finalize_timeout_safe",
+        "confirmedHealthy": False, "probeInFlight": False, "recoveryHealthCount": 0,
+        "nextProbeAt": final.isoformat(), "lastSorryAt": sorry.isoformat(), "lastFailureReference": ref,
+    }
+    if case == "new_challenge":
+        availability["lastChallengeIncidentId"] = "live-challenge"
+    monkeypatch.setattr(recovery, "availability_path", lambda: tmp_path / "availability.json")
+    ctx = tmp_path / "context.json"
+    monkeypatch.setattr(navigation_runtime_context, "DEFAULT_CONTEXT_PATH", ctx)
+    fp = "pokemon|en|sv3pt5|55|golduck|raw|raw|au|aud"
+    ctx.write_text(json.dumps({
+        "currentAttemptId": "other" if case == "changed_context" else old, "currentPriceKeyId": "golduck",
+        "currentMarket": "AU", "currentCurrency": "AUD", "preSubmitOnly": False,
+        "recordedAtUtc": (final - timedelta(minutes=1)).isoformat(), "currentFingerprint": fp,
+    }), encoding="utf-8")
+    receipts = tmp_path / "native_recovery_receipts"
+    receipts.mkdir()
+    receipt = receipts / ("a" * 64 + ".jsonl")
+    claim = {"attemptId": old, "incidentId": cid, "status": "CLAIMED"}
+    if case == "replacement_chain":
+        claim["replacementFor"] = "native-recovery-" + "b" * 64
+    if case == "prior_budget_retry":
+        claim["retryOf"] = "native-recovery-" + "b" * 64
+    finish = {"attemptId": old, "incidentId": cid, "status": "PROBE_FAILED_SAFE",
+              "navigationStage": "sold_click" if case == "wrong_stage" else "submit",
+              "navigationCode": "Rendered pricing control changed or is obscured"}
+    receipt.write_text("\n".join(map(json.dumps, [claim, finish])), encoding="utf-8")
+    canonical = tmp_path / "events"
+    canonical.mkdir()
+    monkeypatch.setattr(events, "DEFAULT_EVENTS_DIR", canonical)
+    monkeypatch.delenv("CARDSCANR_LIVE_NAV_ATTEMPTS_DIR", raising=False)
+    if case == "not_canonical":
+        other = tmp_path / "other"
+        other.mkdir()
+        monkeypatch.setenv("CARDSCANR_LIVE_NAV_ATTEMPTS_DIR", str(other))
+    path = events.event_path(old)
+    event = {"market": "AU", "currency": "AUD", "fingerprint": "other" if case == "wrong_fingerprint" else fp,
+             "timestamp": (final - timedelta(seconds=5)).isoformat()}
+    monkeypatch.setattr(events, "lookup_search_submission_event",
+                        lambda aid, expected_price_key_id: {"valid": aid == old and expected_price_key_id == "golduck",
+                                                           "event": event})
+    if case != "no_marker":
+        path.write_text(json.dumps(event), encoding="utf-8")
+    actual = recovery._obscured_submit_prior_card(
+        old, incident, cid, "golduck" if case == "same_key" else "another-card", availability, now=now,
+    )
+    assert actual == (fp if case in {"valid", "prior_budget_retry"} else None)
+    if case != "no_marker":
+        assert path.exists()
+
+
+def test_replacement_still_requires_owner_and_open_budget(reviewed_state, monkeypatch):
+    path, review = reviewed_state
+    review["replacementFor"] = "native-recovery-" + "a" * 64
+    review["browserIdentity"] = {"pid": 1, "sessionId": 1, "targetId": "page", "browserId": "browser"}
+    path.write_text(json.dumps(review), encoding="utf-8")
+    monkeypatch.setattr(recovery, "_obscured_submit_prior_card", lambda *_a, **_kw: "fixture|en|set|55|golduck")
+    monkeypatch.setattr(recovery, "_assert_reviewed_browser", lambda *_: None)
+    monkeypatch.setattr(recovery, "_recovery_budget_block", lambda: "HOURLY_SUBMISSION_CEILING")
+    with pytest.raises(RuntimeError, match="OWNER_APPROVAL_REQUIRED"):
+        recovery.run_native_recovery(path, "")
+    assert recovery.run_native_recovery(path, recovery.APPROVAL)["status"] == "PROBE_DEFERRED_BUDGET"
+    assert not (path.parent / "native_recovery_receipts").exists()
+
+
+def test_replacement_dispatches_once_with_distinct_card_and_retains_provenance(reviewed_state, monkeypatch):
+    from cardscanr_market_engine.providers.errors import ProviderError
+
+    path, review = reviewed_state
+    old = "native-recovery-" + "f" * 64
+    fp = "pokemon|en|sv3pt5|55|golduck|raw|raw|au|aud"
+    review["replacementFor"] = old
+    review["browserIdentity"] = {"pid": 1, "sessionId": 1, "targetId": "page", "browserId": "browser"}
+    path.write_text(json.dumps(review), encoding="utf-8")
+    monkeypatch.setattr(recovery, "_obscured_submit_prior_card", lambda *_a, **_kw: fp)
+    monkeypatch.setattr(recovery, "_assert_reviewed_browser", lambda *_: None)
+    calls = []
+
+    def fake_fetch(key, attempt, **kwargs):
+        calls.append((key, attempt, kwargs))
+        raise ProviderError("simulated local nonsecurity failure")
+
+    monkeypatch.setattr(recovery, "_fetch", fake_fetch)
+    result = recovery.run_native_recovery(path, recovery.APPROVAL)
+    assert result["status"] == "PROBE_FAILED_SAFE"
+    assert result["attemptId"] != old
+    assert calls == [("fixture-key", result["attemptId"], {"different_from": fp})]
+    receipts = list((path.parent / "native_recovery_receipts").glob("*.jsonl"))
+    assert len(receipts) == 1
+    claim, terminal = [json.loads(line) for line in receipts[0].read_text(encoding="utf-8").splitlines()]
+    assert claim["replacementFor"] == old and terminal["status"] == "PROBE_FAILED_SAFE"
+    with pytest.raises(RuntimeError, match="OWNER_REVIEW_STATE_CHANGED"):
+        recovery.run_native_recovery(path, recovery.APPROVAL)
+    assert len(calls) == 1

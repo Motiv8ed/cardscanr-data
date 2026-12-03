@@ -141,7 +141,7 @@ def _recovery_budget_block() -> str | None:
     return budget.transient_hard_stop() or budget.budget_exhausted()
 
 
-def _fetch(price_key_id: str, attempt_id: str):
+def _fetch(price_key_id: str, attempt_id: str, *, different_from: str | None = None):
     from .config import MarketEngineConfig, supabase_secret_key_from_env
     from .continuous_safety import ContinuousSafetyBudget
     from .marketplaces import resolve_marketplace_config
@@ -162,6 +162,11 @@ def _fetch(price_key_id: str, attempt_id: str):
     key = client.get_price_key(price_key_id)
     if key.id != price_key_id or key.market_country.upper() != "AU" or key.currency.upper() != "AUD":
         raise RuntimeError("REVIEWED_AU_PRICE_KEY_REQUIRED")
+    if different_from is not None and (
+        not isinstance(key.fingerprint, str) or len(key.fingerprint.split("|")) < 5
+        or key.fingerprint.casefold().split("|")[4] == different_from.casefold().split("|")[4]
+    ):
+        raise RuntimeError("RECOVERY_REQUIRES_DIFFERENT_CARD")
     market = resolve_marketplace_config(market_country="AU", currency="AUD", marketplace="ebay")
     request = ProviderRequest(
         price_key=key, market_country="AU", currency="AUD", marketplace=market.marketplace,
@@ -195,7 +200,7 @@ def _safe_navigation_failure(exc: ProviderError) -> dict:
     code = search.get("resultCode")
     result = {}
     if isinstance(stage, str) and stage in {
-        "initial", "search_form", "submit", "results_and_sold_control",
+        "initial", "search_form", "submit_preflight", "submit", "results_and_sold_control",
         "sold_click", "sold_result_verification", "complete",
     }:
         result["navigationStage"] = stage
@@ -342,6 +347,81 @@ def _matches_unsubmitted_budget_retry(
         return False
 
 
+def _obscured_submit_prior_card(
+    prior: object, incident: dict, incident_id: str, price_key: str, availability: dict, *, now: datetime,
+) -> str | None:
+    # A marked attempt is never replayable. Owner review may pick one different
+    # card to test a repaired local UI during the same, already-expired outage.
+    from .live_navigation_attempt import DEFAULT_EVENTS_DIR, event_path, lookup_search_submission_event
+    from .navigation_runtime_context import DEFAULT_CONTEXT_PATH
+
+    if (
+        not isinstance(prior, str) or not re.fullmatch(r"native-recovery-[0-9a-f]{64}", prior)
+        or availability.get("lastOutcome") != "probe_finalize_timeout_safe"
+        or availability.get("probeInFlight") is not False
+        or availability.get("confirmedHealthy") is not False
+        or availability.get("recoveryHealthCount") != 0
+        or not _matches_expired_transient_incident(
+            incident, incident_id, {**availability, "lastOutcome": "cooldown_expired_probe_required"}, now=now
+        )
+    ):
+        return None
+    try:
+        receipt = availability_path().parent / "native_recovery_receipts" / (
+            prior.removeprefix("native-recovery-") + ".jsonl"
+        )
+        _sha(receipt)
+        _sha(DEFAULT_CONTEXT_PATH)
+        rows = [json.loads(line) for line in receipt.read_text(encoding="utf-8").splitlines()]
+        claim = {"attemptId": prior, "incidentId": incident_id, "status": "CLAIMED"}
+        if len(rows) != 2 or not isinstance(rows[0], dict):
+            return None
+        # Permit a historical unsubmitted-budget retry to be the blocked test,
+        # but no second replacement, and no unrelated challenge or local error.
+        if "retryOf" in rows[0]:
+            old = rows[0]["retryOf"]
+            if not isinstance(old, str) or old == prior or not re.fullmatch(r"native-recovery-[0-9a-f]{64}", old):
+                return None
+            claim["retryOf"] = old
+        if rows[0] != claim or rows[1] != {
+            "attemptId": prior, "incidentId": incident_id, "status": "PROBE_FAILED_SAFE",
+            "navigationStage": "submit", "navigationCode": "Rendered pricing control changed or is obscured",
+        }:
+            return None
+        context = json.loads(DEFAULT_CONTEXT_PATH.read_text(encoding="utf-8"))
+        old_key = context.get("currentPriceKeyId")
+        if (
+            context.get("currentAttemptId") != prior or context.get("currentMarket") != "AU"
+            or context.get("currentCurrency") != "AUD" or context.get("preSubmitOnly") is not False
+            or not isinstance(old_key, str) or not old_key or old_key == price_key
+        ):
+            return None
+        marker_path = event_path(prior)
+        if marker_path.parent != DEFAULT_EVENTS_DIR.resolve() or marker_path.is_symlink():
+            return None
+        _sha(marker_path)
+        marker = lookup_search_submission_event(prior, expected_price_key_id=old_key)
+        event = marker.get("event") or {}
+        fingerprint = event.get("fingerprint")
+        if (
+            not marker.get("valid") or event.get("market") != "AU" or event.get("currency") != "AUD"
+            or not isinstance(fingerprint, str) or len(fingerprint.split("|")) < 5
+            or fingerprint != context.get("currentFingerprint")
+        ):
+            return None
+        started = parse_utc(context.get("recordedAtUtc"))
+        marked = parse_utc(event.get("timestamp"))
+        finalized = parse_utc(availability.get("nextProbeAt"))
+        if (
+            not started or not marked or not finalized or not started <= marked <= finalized <= now
+            or finalized - started > timedelta(minutes=3) or now - finalized > timedelta(hours=4)
+        ):
+            return None
+        return fingerprint
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
 def run_native_recovery(review_file: Path | None, approval: str) -> dict:
     if approval != APPROVAL or review_file is None:
         raise RuntimeError("OWNER_APPROVAL_REQUIRED")
@@ -355,6 +435,7 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
     price_key = review.get("priceKeyId")
     incident_id = review.get("incidentId")
     retry_of = review.get("retryOf")
+    replacement_for = review.get("replacementFor")
     if (review.get("schema") != "cardscanr-owner-native-au-probe-v1"
             or review.get("release") != _release()
             or not expires or not now < expires <= now + timedelta(minutes=30)
@@ -376,6 +457,15 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
     local_only = (availability.get("lastOutcome") == "local_runtime_recovery_probe_required"
                   and local_digest is not None and incident_id == "local-runtime-hold")
     incident = get_incident(incident_id) or {}
+    different_from = None
+    if replacement_for is not None:
+        if retry_of is not None or local_digest is not None:
+            raise RuntimeError("REVIEWED_REPLACEMENT_CONFLICT")
+        different_from = _obscured_submit_prior_card(
+            replacement_for, incident, incident_id, price_key, availability, now=now,
+        )
+        if different_from is None:
+            raise RuntimeError("REVIEWED_REPLACEMENT_NOT_PROVEN")
     if retry_of is not None and not (
         local_digest is None
         and _matches_unsubmitted_budget_retry(retry_of, incident, incident_id, price_key, availability, now=now)
@@ -390,7 +480,7 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
             local_digest is None
             and _matches_expired_transient_incident(incident, incident_id, availability, now=now)
         )
-        if not reconciled_challenge and not expired_transient and retry_of is None:
+        if not reconciled_challenge and not expired_transient and retry_of is None and different_from is None:
             raise RuntimeError("REVIEWED_INCIDENT_NOT_RECONCILED")
     if (not gate.allowed or gate.availability_state != "PROBE_REQUIRED" or gate.probe_in_flight
             or availability.get("lastOutcome") not in REVIEW_OUTCOMES):
@@ -415,6 +505,11 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
     ):
         raise RuntimeError("REVIEWED_RETRY_NOT_PROVEN_UNSUBMITTED")
 
+    if replacement_for is not None and _obscured_submit_prior_card(
+        replacement_for, incident, incident_id, price_key, availability, now=_now(),
+    ) != different_from:
+        raise RuntimeError("REVIEWED_REPLACEMENT_NOT_PROVEN")
+
     # Claim one immutable receipt for this reviewed state before changing the gate.
     identity = hashlib.sha256(json.dumps(reviewed, sort_keys=True).encode()).hexdigest()
     receipt_dir = availability_path().parent / "native_recovery_receipts"
@@ -431,7 +526,10 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
             stream.flush()
             os.fsync(stream.fileno())
 
-        write("CLAIMED", {"retryOf": retry_of} if retry_of is not None else None)
+        provenance = {"retryOf": retry_of} if retry_of is not None else None
+        if replacement_for is not None:
+            provenance = {"replacementFor": replacement_for}
+        write("CLAIMED", provenance)
         started = begin_probe(market="AU", expected_updated_at=availability["updatedAtUtc"]).to_dict()["updatedAtUtc"]
         from .providers.desktop_win32_ebay_nav import recovery_browser_scope
 
@@ -442,7 +540,10 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
             try:
                 if not evaluate_native_browser_work_gate().allowed:
                     raise RuntimeError("RECOVERY_GATE_CHANGED")
-                result = _fetch(price_key, attempt_id)
+                if different_from is None:
+                    result = _fetch(price_key, attempt_id)
+                else:
+                    result = _fetch(price_key, attempt_id, different_from=different_from)
                 meta = result.raw_metadata
                 capture = meta.get("currentJobCapture") or {}
                 valid = lookup_search_submission_event(attempt_id, expected_price_key_id=price_key)

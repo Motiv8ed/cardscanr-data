@@ -42,7 +42,22 @@ def test_native_windows_worker_launch_recovery_and_hold(tmp_path, monkeypatch):
             parts = urlsplit(self.path)
             params = parse_qs(parts.query)
             if parts.path == "/":
-                body = '<form action="/sch/"><input name="_nkw"><button>Search</button></form>'
+                body = (
+                    '<style nonce="pricing-fixture">.lightbox-dialog:not([hidden]) {'
+                    'position:fixed;inset:0;z-index:999;background:white }</style>'
+                    '<form action="/sch/"><input name="_nkw"><button>Search</button></form>'
+                    '<div role="dialog" class="lightbox-dialog" hidden>'
+                    '<h2>Get AU $10.00 off when you purchase in our app!</h2>'
+                    '<button type="button" class="lightbox-dialog__close" aria-label="Close">Close</button>'
+                    '</div><script nonce="pricing-fixture">'
+                    'const dialog = document.querySelector("[role=dialog]");'
+                    'document.querySelector("input").addEventListener("input", () => {dialog.hidden = false});'
+                    'dialog.querySelector("button").addEventListener("click", () => {'
+                    'dialog.hidden = true; document.querySelector("form").dataset.promoClosed = "1"; });'
+                    'document.querySelector("form").addEventListener("submit", e => {'
+                    'if (e.currentTarget.dataset.promoClosed !== "1") e.preventDefault(); });'
+                    '</script>'
+                )
             elif parts.path == "/sch/" and "LH_Sold" not in params:
                 events = sorted(path.name.split(".")[0] for path in attempts_dir.glob("*.json"))
                 received.append([lookup_search_submission_event(event) for event in events])
@@ -55,7 +70,8 @@ def test_native_windows_worker_launch_recovery_and_hold(tmp_path, monkeypatch):
                 return
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Security-Policy", "default-src 'none'; form-action 'self'")
+            self.send_header("Content-Security-Policy", "default-src 'none'; form-action 'self'; "
+                             "script-src 'nonce-pricing-fixture'; style-src 'nonce-pricing-fixture'")
             self.end_headers()
             self.wfile.write(("<!doctype html><title>Local Windows pricing worker</title>" + body).encode())
 
