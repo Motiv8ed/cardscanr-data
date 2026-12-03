@@ -49,3 +49,22 @@ are not evidence.
 4. Keep the active rollback receipts for both publication paths. Automate the
    release gate only once the build paths take the same source input; this
    checker is offline and does not deploy, switch endpoints, or delete records.
+
+## Build both outputs from one source
+
+Run `tools/build_shared_catalogue_release.py` with the reviewed monolithic
+canonical SQLite snapshot, its exact SHA-256, the checked-out website
+`build_catalogue_shards.py`, a fresh local output folder, and a release ID.
+The Android builder consumes the source directly. The website adapter projects
+those same identities and printed values (including Japanese native names and
+explicit physical printing IDs) into the format the existing website builder
+expects. A matching identity report is required before the local receipt is
+written. This tool does not publish anything.
+
+For a full candidate, provide the exact sealed website floor via
+`--existing-website` and the active mobile floor via `--existing-app-manifest`,
+`--existing-en-pack` and `--existing-ja-pack`. These reject any drop from
+existing surfaces, including currently app-only printings. A small preview can
+omit the baseline flags, but its receipt is never approval to replace the live
+catalogues. If the canonical snapshot contains several physical rows under one
+base ID, stop and model those separately rather than collapsing them.
