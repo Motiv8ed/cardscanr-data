@@ -14,6 +14,13 @@ import time
 from pathlib import Path
 from typing import Any
 
+if __name__ == "__main__":
+    # Emit before project imports so a stalled startup is distinguishable.
+    try:
+        os.write(2, b"CARDSCANR_CAPTURE_PHASE=bootstrap\n")
+    except OSError:
+        pass
+
 ROOT = Path(__file__).resolve().parent.parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -728,8 +735,6 @@ def main(argv: list[str] | None = None) -> int:
             error=f"{type(exc).__name__}:{exc}",
         )
 
-    # Reference soft budget so linters/static tools see it used.
-    _ = soft
     return result_code
 
 
