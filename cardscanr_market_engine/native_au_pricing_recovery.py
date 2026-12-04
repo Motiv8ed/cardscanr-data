@@ -131,29 +131,38 @@ class _NoAdditionalSubmission:
         return "OWNER_RECOVERY_LIMIT_ONE"
 
 
-def _recovery_budget():
-    """Use the same ledger with a bounded default for one owner-approved probe."""
+def _recovery_budget(*, expired_transient: bool = False):
+    """Use the shared ledger; only a reviewed transient outage gets the native lane."""
     from .continuous_safety import ContinuousSafetyBudget
     from .supabase_env_loader import load_supabase_env
 
     load_supabase_env()
     budget = ContinuousSafetyBudget.from_env()
-    # This is a local admission limit, not an eBay quota. Explicit operator
-    # configuration still wins downward; do not borrow the worker's 300/day cap.
+    # Keep the conservative limit for challenge, replacement and local fault reviews.
+    # Exact expired ordinary eBay incidents can use the existing native AU total;
+    # their attempts still count against the same rolling ledger as normal searches.
+    ceiling = 100
+    if expired_transient:
+        policy = json.loads((ROOT / "config/native_au_pricing_budget.json").read_text(encoding="utf8"))
+        if policy != {"combinedDailyLimit": 300, "reservedRecoverySlots": 1}:
+            raise RuntimeError("INVALID_NATIVE_AU_DAILY_BUDGET_POLICY")
+        ceiling = policy["combinedDailyLimit"]
     configured = os.environ.get("MAX_LIVE_SUBMISSIONS_PER_DAY")
     budget.max_submissions_per_day = (
-        100 if configured is None else min(100, budget.max_submissions_per_day)
+        ceiling if configured is None else min(ceiling, budget.max_submissions_per_day)
     )
     return budget
 
 
-def _recovery_budget_block() -> str | None:
+def _recovery_budget_block(*, expired_transient: bool = False) -> str | None:
     """Inspect the same policy used by locked reservation without using a slot."""
-    budget = _recovery_budget()
+    budget = _recovery_budget(expired_transient=expired_transient)
     return budget.transient_hard_stop() or budget.budget_exhausted()
 
 
-def _fetch(price_key_id: str, attempt_id: str, *, different_from: str | None = None):
+def _fetch(
+    price_key_id: str, attempt_id: str, *, different_from: str | None = None, expired_transient: bool = False,
+):
     from .config import MarketEngineConfig, supabase_secret_key_from_env
     from .marketplaces import resolve_marketplace_config
     from .models import ProviderRequest
@@ -188,7 +197,7 @@ def _fetch(price_key_id: str, attempt_id: str, *, different_from: str | None = N
         current_attempt_id=attempt_id, current_price_key_id=key.id, current_fingerprint=key.fingerprint,
         current_market="AU", current_currency="AUD",
     ))
-    budget = _recovery_budget()
+    budget = _recovery_budget(expired_transient=expired_transient)
     if not evaluate_native_browser_work_gate().allowed:
         raise RuntimeError("RECOVERY_GATE_CHANGED")
     if budget.reserve_live_submission(market="AU"):
@@ -526,6 +535,7 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
         and _matches_unsubmitted_budget_retry(retry_of, incident, incident_id, price_key, availability, now=now)
     ):
         raise RuntimeError("REVIEWED_RETRY_NOT_PROVEN_UNSUBMITTED")
+    expired_transient = False
     if not local_only:
         reconciled_challenge = (
             incident.get("market") == "AU" and incident.get("incidentType") == "CHALLENGE"
@@ -551,7 +561,9 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
 
     # An expected budget wait must not consume review evidence or change the gate.
     # The existing atomic reservation still controls concurrent admission in _fetch.
-    budget_block = _recovery_budget_block()
+    # Historical replacements are not fresh reviews of this expired outage.
+    use_native_recovery_lane = expired_transient and replacement_for is None
+    budget_block = _recovery_budget_block(expired_transient=use_native_recovery_lane)
     if budget_block:
         return {"status": "PROBE_DEFERRED_BUDGET", "reason": budget_block}
     if _reviewed_state() != reviewed or hold_digest(local_hold_path) != local_digest:
@@ -601,7 +613,8 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
                 if not evaluate_native_browser_work_gate().allowed:
                     raise RuntimeError("RECOVERY_GATE_CHANGED")
                 if different_from is None:
-                    result = _fetch(price_key, attempt_id)
+                    result = (_fetch(price_key, attempt_id, expired_transient=True)
+                              if use_native_recovery_lane else _fetch(price_key, attempt_id))
                 else:
                     result = _fetch(price_key, attempt_id, different_from=different_from)
                 meta = result.raw_metadata

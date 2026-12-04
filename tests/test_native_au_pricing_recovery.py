@@ -35,7 +35,7 @@ def reviewed_state(tmp_path, monkeypatch):
     (tmp_path / "ops.json").write_text('{"version":1,"markets":{}}', encoding="utf-8")
     monkeypatch.setattr(recovery, "_assert_windows_runtime_idle", lambda: None)
     monkeypatch.setattr(recovery, "_release", lambda: "fixture-release")
-    monkeypatch.setattr(recovery, "_recovery_budget_block", lambda: None)
+    monkeypatch.setattr(recovery, "_recovery_budget_block", lambda **_scope: None)
     path = tmp_path / "review.json"
     document = {
         "schema": "cardscanr-owner-native-au-probe-v1", "release": "fixture-release",
@@ -53,7 +53,7 @@ def test_budget_wait_does_not_consume_review_or_start_attempt(reviewed_state, mo
     review["browserIdentity"] = {"pid": 1, "sessionId": 1, "targetId": "page", "browserId": "browser"}
     path.write_text(json.dumps(review), encoding="utf-8")
     monkeypatch.setattr(recovery, "_assert_reviewed_browser", lambda *_: None)
-    monkeypatch.setattr(recovery, "_recovery_budget_block", lambda: reason)
+    monkeypatch.setattr(recovery, "_recovery_budget_block", lambda **_scope: reason)
 
     def unexpected(*_args, **_kwargs):
         pytest.fail("A budget wait cannot claim the probe or submit a search")
@@ -572,7 +572,7 @@ def test_retry_still_requires_fresh_owner_review_and_respects_budget(reviewed_st
     verified = []
     monkeypatch.setattr(recovery, "_matches_unsubmitted_budget_retry", lambda *_a, **_kw: True)
     monkeypatch.setattr(recovery, "_assert_reviewed_browser", lambda *args: verified.append(args))
-    monkeypatch.setattr(recovery, "_recovery_budget_block", lambda: "DAILY_SUBMISSION_CEILING")
+    monkeypatch.setattr(recovery, "_recovery_budget_block", lambda **_scope: "DAILY_SUBMISSION_CEILING")
     with pytest.raises(RuntimeError, match="OWNER_APPROVAL_REQUIRED"):
         recovery.run_native_recovery(path, "")
     assert recovery.run_native_recovery(path, recovery.APPROVAL) == {
@@ -666,7 +666,7 @@ def test_replacement_still_requires_owner_and_open_budget(reviewed_state, monkey
     path.write_text(json.dumps(review), encoding="utf-8")
     monkeypatch.setattr(recovery, "_obscured_submit_prior_card", lambda *_a, **_kw: "fixture|en|set|55|golduck")
     monkeypatch.setattr(recovery, "_assert_reviewed_browser", lambda *_: None)
-    monkeypatch.setattr(recovery, "_recovery_budget_block", lambda: "HOURLY_SUBMISSION_CEILING")
+    monkeypatch.setattr(recovery, "_recovery_budget_block", lambda **_scope: "HOURLY_SUBMISSION_CEILING")
     with pytest.raises(RuntimeError, match="OWNER_APPROVAL_REQUIRED"):
         recovery.run_native_recovery(path, "")
     assert recovery.run_native_recovery(path, recovery.APPROVAL)["status"] == "PROBE_DEFERRED_BUDGET"
@@ -755,3 +755,56 @@ def test_recovery_default_daily_budget_keeps_stricter_operator_limit(monkeypatch
     monkeypatch.setenv("MAX_LIVE_SUBMISSIONS_PER_DAY", "invalid")
     with pytest.raises(ValueError):
         recovery._recovery_budget()
+
+
+@pytest.mark.parametrize(("prior", "old_reason", "native_reason"), [
+    (99, None, None),
+    (105, "DAILY_SUBMISSION_CEILING", None),
+    (299, "DAILY_SUBMISSION_CEILING", None),
+    (300, "DAILY_SUBMISSION_CEILING", "DAILY_SUBMISSION_CEILING"),
+])
+def test_expired_au_outage_reserves_within_shared_limit(
+    monkeypatch, tmp_path, prior, old_reason, native_reason,
+):
+    from cardscanr_market_engine import continuous_safety, supabase_env_loader
+
+    monkeypatch.setattr(supabase_env_loader, "load_supabase_env", lambda: None)
+    path = tmp_path / "ledger.json"
+    monkeypatch.setattr(continuous_safety, "BUDGET_LEDGER_PATH", path)
+    monkeypatch.delenv("MAX_LIVE_SUBMISSIONS_PER_DAY", raising=False)
+    monkeypatch.setenv("MAX_LIVE_SUBMISSIONS_PER_HOUR", "20")
+    now = datetime.now(timezone.utc)
+    seed = continuous_safety.ContinuousSafetyBudget()
+    for _ in range(prior):
+        seed.record_submission(now=now - timedelta(hours=2), market="AU")
+    path.write_text(json.dumps(seed.to_payload()), encoding="utf8")
+
+    assert recovery._recovery_budget_block() == old_reason
+    assert recovery._recovery_budget_block(expired_transient=True) == native_reason
+    # Simulate scheduled worker with one slot reserved inside the native total.
+    assert continuous_safety.ContinuousSafetyBudget.from_env().submissions_24h() == prior
+    monkeypatch.setenv("MAX_LIVE_SUBMISSIONS_PER_DAY", "299")
+    normal = continuous_safety.ContinuousSafetyBudget.from_env()
+    assert normal.budget_exhausted() == ("DAILY_SUBMISSION_CEILING" if prior >= 299 else None)
+    monkeypatch.delenv("MAX_LIVE_SUBMISSIONS_PER_DAY")
+    probe = recovery._recovery_budget(expired_transient=True)
+    assert probe.reserve_live_submission(market="AU") == native_reason
+    assert probe.submissions_24h() == prior + (native_reason is None)
+    if prior == 299:
+        assert probe.reserve_live_submission(market="AU") == "DAILY_SUBMISSION_CEILING"
+
+
+def test_expired_outage_retains_hourly_and_operator_limits(monkeypatch, tmp_path):
+    from cardscanr_market_engine import continuous_safety, supabase_env_loader
+
+    monkeypatch.setattr(supabase_env_loader, "load_supabase_env", lambda: None)
+    path = tmp_path / "ledger.json"
+    monkeypatch.setattr(continuous_safety, "BUDGET_LEDGER_PATH", path)
+    monkeypatch.setenv("MAX_LIVE_SUBMISSIONS_PER_DAY", "110")
+    monkeypatch.setenv("MAX_LIVE_SUBMISSIONS_PER_HOUR", "1")
+    seed = continuous_safety.ContinuousSafetyBudget()
+    seed.record_submission(market="AU")
+    path.write_text(json.dumps(seed.to_payload()), encoding="utf8")
+    probe = recovery._recovery_budget(expired_transient=True)
+    assert probe.max_submissions_per_day == 110
+    assert probe.reserve_live_submission(market="AU") == "HOURLY_SUBMISSION_CEILING"
