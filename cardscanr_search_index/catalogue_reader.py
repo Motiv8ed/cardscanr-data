@@ -474,6 +474,9 @@ def collect_catalogue_snapshot(catalogue_root: Path = DEFAULT_CATALOGUE_ROOT) ->
             ] = sha256_file(supp_path)
         set_index = {item.set_id for item in iter_set_records(catalogue_root, language=language)}
         set_index |= set(_approved_supplemental_set_ids(catalogue_root, language=language))
+        alias_path = catalogue_root / "catalog" / "pokemon" / language / "verified_base_aliases.json"
+        if alias_path.exists():
+            snapshot.source_hashes[f"catalog/pokemon/{language}/verified_base_aliases.json"] = sha256_file(alias_path)
         cards_dir = catalogue_root / "catalog" / "pokemon" / language / "cards"
         for set_id in sorted(set_index):
             path = cards_dir / f"{set_id}.json"
