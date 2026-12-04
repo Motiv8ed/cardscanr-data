@@ -735,3 +735,23 @@ def test_fresh_recovery_reads_current_sold_document_only(monkeypatch, case):
     else:
         with pytest.raises(RuntimeError):
             recovery.fresh_sold_page_evidence({"targetId":"fixture"},now)
+
+
+def test_recovery_default_daily_budget_keeps_stricter_operator_limit(monkeypatch, tmp_path):
+    from cardscanr_market_engine import continuous_safety
+    from cardscanr_market_engine import supabase_env_loader
+
+    monkeypatch.setattr(supabase_env_loader, "load_supabase_env", lambda: None)
+    monkeypatch.setattr(continuous_safety, "BUDGET_LEDGER_PATH", tmp_path / "ledger.json")
+    monkeypatch.setenv("MAX_LIVE_SUBMISSIONS_PER_HOUR", "20")
+    monkeypatch.delenv("MAX_LIVE_SUBMISSIONS_PER_DAY", raising=False)
+    budget = recovery._recovery_budget()
+    assert budget.max_submissions_per_day == 100
+    assert budget.max_submissions_per_hour == 20
+    assert continuous_safety.ContinuousSafetyBudget.from_env().max_submissions_per_day == 60
+    for configured, expected in [("60", 60), ("300", 100)]:
+        monkeypatch.setenv("MAX_LIVE_SUBMISSIONS_PER_DAY", configured)
+        assert recovery._recovery_budget().max_submissions_per_day == expected
+    monkeypatch.setenv("MAX_LIVE_SUBMISSIONS_PER_DAY", "invalid")
+    with pytest.raises(ValueError):
+        recovery._recovery_budget()

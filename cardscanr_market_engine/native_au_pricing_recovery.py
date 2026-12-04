@@ -131,19 +131,30 @@ class _NoAdditionalSubmission:
         return "OWNER_RECOVERY_LIMIT_ONE"
 
 
-def _recovery_budget_block() -> str | None:
-    """Inspect the current limits without reserving a submission."""
+def _recovery_budget():
+    """Use the same ledger with a bounded default for one owner-approved probe."""
     from .continuous_safety import ContinuousSafetyBudget
     from .supabase_env_loader import load_supabase_env
 
     load_supabase_env()
     budget = ContinuousSafetyBudget.from_env()
+    # This is a local admission limit, not an eBay quota. Explicit operator
+    # configuration still wins downward; do not borrow the worker's 300/day cap.
+    configured = os.environ.get("MAX_LIVE_SUBMISSIONS_PER_DAY")
+    budget.max_submissions_per_day = (
+        100 if configured is None else min(100, budget.max_submissions_per_day)
+    )
+    return budget
+
+
+def _recovery_budget_block() -> str | None:
+    """Inspect the same policy used by locked reservation without using a slot."""
+    budget = _recovery_budget()
     return budget.transient_hard_stop() or budget.budget_exhausted()
 
 
 def _fetch(price_key_id: str, attempt_id: str, *, different_from: str | None = None):
     from .config import MarketEngineConfig, supabase_secret_key_from_env
-    from .continuous_safety import ContinuousSafetyBudget
     from .marketplaces import resolve_marketplace_config
     from .models import ProviderRequest
     from .navigation_runtime_context import NavigationRuntimeContext, apply_context_to_environ
@@ -177,7 +188,7 @@ def _fetch(price_key_id: str, attempt_id: str, *, different_from: str | None = N
         current_attempt_id=attempt_id, current_price_key_id=key.id, current_fingerprint=key.fingerprint,
         current_market="AU", current_currency="AUD",
     ))
-    budget = ContinuousSafetyBudget.from_env()
+    budget = _recovery_budget()
     if not evaluate_native_browser_work_gate().allowed:
         raise RuntimeError("RECOVERY_GATE_CHANGED")
     if budget.reserve_live_submission(market="AU"):
