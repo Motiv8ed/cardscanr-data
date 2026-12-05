@@ -123,6 +123,9 @@ def _assert_reviewed_browser(expected: dict, expires: datetime) -> None:
                 and "G'day CardScanR!" in page.get("body", "").splitlines()[:60]
                 and _search_form(page)):
             raise RuntimeError("REVIEWED_NORMAL_AU_PAGE_REQUIRED")
+    from .providers.desktop_win32_ebay_nav import renderer_ready_for_target
+    if not renderer_ready_for_target(target):
+        raise RuntimeError("NATIVE_PRICING_RENDERER_NOT_READY")
     _verify_browser(expected, expires, target)
 
 
@@ -227,6 +230,7 @@ def _safe_navigation_failure(exc: ProviderError) -> dict:
     if isinstance(code, str) and code in {
         "WINDOWS_PRICING_PAGE_NOT_CONFIRMED", "SOLD_CONTROL_CHANGED",
         "NATIVE_PRICING_TAB_HIDDEN", "NATIVE_PRICING_TAB_STATE_UNKNOWN",
+        "NATIVE_PRICING_RENDERER_NOT_READY",
         "SOLD_CONTROL_OR_BROWSER_OWNER_UNVERIFIED",
         "Rendered pricing control changed or is obscured",
         "SOLD_STATE_NOT_VERIFIED", "MARKETPLACE_WORK_GATE_BLOCKED", "SOLD_TRACE_ARM_FAILED",
