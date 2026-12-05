@@ -614,7 +614,7 @@ def run_worker_loop(
                             return 0
                         sleep_func(max(poll_seconds, 15))
                         continue
-                    if local_hold:
+                    if local_hold and read_hold(local_hold_path) is None:
                         persist_hold(local_hold_path, local_hold)
             if local_hold:
                 # Request a reviewed probe only by tightening an otherwise healthy gate.
