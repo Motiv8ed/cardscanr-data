@@ -585,12 +585,15 @@ def test_retry_still_requires_fresh_owner_review_and_respects_budget(reviewed_st
 
 @pytest.mark.parametrize("case", ["valid", "prior_budget_retry", "no_marker", "not_canonical", "same_key",
                                   "wrong_fingerprint", "new_challenge", "changed_context", "expired",
-                                  "wrong_stage", "replacement_chain"])
+                                  "wrong_stage", "replacement_chain", "sold_valid", "sold_expired",
+                                  "sold_pointer", "sold_http", "sold_incomplete", "sold_missing",
+                                  "sold_request", "sold_wrong_diagnosis", "sold_duplicate", "sold_wrong_type",
+                                  "sold_replacement_chain", "sold_same_key", "sold_new_challenge", "sold_no_marker"])
 def test_reviewed_replacement_proves_prior_marker_without_replaying_it(tmp_path, monkeypatch, case):
     from cardscanr_market_engine import live_navigation_attempt as events, navigation_runtime_context
 
     now = datetime.now(timezone.utc)
-    final = now - timedelta(hours=5 if case == "expired" else 1)
+    final = now - timedelta(hours=5 if case in {"expired", "sold_expired"} else 1)
     old = "native-recovery-" + "a" * 64
     cid = "ordinary-expired-au-outage"
     ref = "TEMPORARY_EBAY_SERVER_FAILURE: fixture"
@@ -609,7 +612,7 @@ def test_reviewed_replacement_proves_prior_marker_without_replaying_it(tmp_path,
         "confirmedHealthy": False, "probeInFlight": False, "recoveryHealthCount": 0,
         "nextProbeAt": final.isoformat(), "lastSorryAt": sorry.isoformat(), "lastFailureReference": ref,
     }
-    if case == "new_challenge":
+    if case in {"new_challenge", "sold_new_challenge"}:
         availability["lastChallengeIncidentId"] = "live-challenge"
     monkeypatch.setattr(recovery, "availability_path", lambda: tmp_path / "availability.json")
     ctx = tmp_path / "context.json"
@@ -624,13 +627,28 @@ def test_reviewed_replacement_proves_prior_marker_without_replaying_it(tmp_path,
     receipts.mkdir()
     receipt = receipts / ("a" * 64 + ".jsonl")
     claim = {"attemptId": old, "incidentId": cid, "status": "CLAIMED"}
-    if case == "replacement_chain":
+    if case in {"replacement_chain", "sold_replacement_chain"}:
         claim["replacementFor"] = "native-recovery-" + "b" * 64
     if case == "prior_budget_retry":
         claim["retryOf"] = "native-recovery-" + "b" * 64
     finish = {"attemptId": old, "incidentId": cid, "status": "PROBE_FAILED_SAFE",
               "navigationStage": "sold_click" if case == "wrong_stage" else "submit",
               "navigationCode": "Rendered pricing control changed or is obscured"}
+    if case.startswith("sold_"):
+        from cardscanr_market_engine.providers.native_sold_trace import COUNTERS, FLAGS
+        trace = {**dict.fromkeys(COUNTERS, 0), **dict.fromkeys(FLAGS, False),
+                 "pressAcknowledged": 1, "releaseAcknowledged": 1, "polls": 73, "traceReady": True}
+        finish.update(navigationStage="sold_result_verification",
+                      navigationCode="WINDOWS_PRICING_PAGE_NOT_CONFIRMED",
+                      soldTrace=trace, recoveryDiagnosis="LOCAL_INPUT_DELIVERY_UNCONFIRMED")
+        if case == "sold_pointer": trace["anyPointerDown"] = 1
+        if case == "sold_http": trace["http429"] = True
+        if case == "sold_incomplete": trace["traceIncomplete"] = True
+        if case == "sold_missing": del trace["http403"]
+        if case == "sold_request": trace["documentRequests"] = 1
+        if case == "sold_wrong_diagnosis": finish["recoveryDiagnosis"] = "TRACE_INCOMPLETE"
+        if case == "sold_duplicate": trace["pressAcknowledged"] = 2
+        if case == "sold_wrong_type": trace["pressAcknowledged"] = True
     receipt.write_text("\n".join(map(json.dumps, [claim, finish])), encoding="utf-8")
     canonical = tmp_path / "events"
     canonical.mkdir()
@@ -646,17 +664,17 @@ def test_reviewed_replacement_proves_prior_marker_without_replaying_it(tmp_path,
     monkeypatch.setattr(events, "lookup_search_submission_event",
                         lambda aid, expected_price_key_id: {"valid": aid == old and expected_price_key_id == "golduck",
                                                            "event": event})
-    if case != "no_marker":
+    if case not in {"no_marker", "sold_no_marker"}:
         path.write_text(json.dumps(event), encoding="utf-8")
     actual = recovery._obscured_submit_prior_card(
-        old, incident, cid, "golduck" if case == "same_key" else "another-card", availability, now=now,
+        old, incident, cid, "golduck" if case in {"same_key", "sold_same_key"} else "another-card", availability, now=now,
     )
-    assert actual == (fp if case in {"valid", "prior_budget_retry"} else None)
+    assert actual == (fp if case in {"valid", "prior_budget_retry", "sold_valid"} else None)
     historical = recovery._obscured_submit_prior_card(
         old, incident, cid, "another-card", availability, now=now, historical_only=True,
     )
-    assert historical == (fp if case == "expired" else None)
-    if case != "no_marker":
+    assert historical == (fp if case in {"expired", "sold_expired"} else None)
+    if case not in {"no_marker", "sold_no_marker"}:
         assert path.exists()
 
 
