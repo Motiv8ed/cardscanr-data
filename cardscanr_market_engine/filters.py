@@ -894,6 +894,17 @@ def filter_comps(price_key: MarketPriceKey, comps: list[SoldComp]) -> list[Evalu
     for comp in comps:
         rejection_reason = _reject_reason(price_key, comp)
         metadata = dict(comp.raw_metadata)
+        # Record grade evidence separately, without changing estimate eligibility.
+        # Never trust an incoming provider-supplied grade bucket.
+        from .graded_comp_discovery import observe_grade
+        observation = observe_grade(comp)
+        metadata["gradeDiscovery"] = {
+            "status": observation.status,
+            "company": observation.company,
+            "grade": observation.grade,
+            "tier": observation.tier,
+            "bucket": observation.bucket,
+        }
         metadata.setdefault("requestedCardName", normalize_text(price_key.card_name))
         metadata.setdefault("requestedCanonicalCardName", normalize_text(_canonical_card_name(price_key)))
         metadata.setdefault("requestedCollectorNumber", normalize_collector_number(price_key.collector_number))
