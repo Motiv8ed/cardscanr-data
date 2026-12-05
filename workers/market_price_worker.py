@@ -589,6 +589,17 @@ def run_worker_loop(
                 # is required before the first post-pause claim, and every later claim.
                 if not GamingResourcePauseController().should_block_new_jobs():
                     local_hold = preclaim_readiness()
+                    if local_hold == "NATIVE_PRICING_RENDERER_NOT_READY":
+                        # Temporary occlusion is not a marketplace incident or a
+                        # persistent fault. No queue claim or provider call here.
+                        logger(f"[market-engine] cycle={cycle} status=RENDERER_WAIT no provider")
+                        _emit_gated_heartbeat(runner, config, cycle=cycle, started_at=started_at,
+                            state="renderer_wait", reason=local_hold,
+                            mode=_heartbeat_gate_mode(continuous=continuous, operation_mode=operation_mode), logger=logger)
+                        if last_cycle:
+                            return 0
+                        sleep_func(max(poll_seconds, 15))
+                        continue
                     if local_hold:
                         persist_hold(local_hold_path, local_hold)
             if local_hold:
