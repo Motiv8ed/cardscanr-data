@@ -271,20 +271,27 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
                     // Modern selection-group links wrap an actual checkbox. Use
                     // that unique enabled unchecked input, not its text container.
                     const inputs = [...control.querySelectorAll('input[type="checkbox"]')];
+                    let rendered = control;
                     if (inputs.length) {
                         if (inputs.length !== 1 || inputs[0].disabled || inputs[0].checked
                             || inputs[0].getAttribute('aria-disabled') === 'true') return false;
                         const input = inputs[0];
-                        if (visible(input)) return targetPoint(input);
-                        // eBay's rendered checkbox icon is the visible control;
-                        // the native input may be display:none. Never click it.
-                        const wrapper = input.parentElement;
-                        const icon = input.nextElementSibling;
-                        if (!wrapper?.matches('span.checkbox') || !icon?.matches('span.checkbox__icon')
-                            || !control.contains(wrapper) || !visible(icon)) return false;
-                        return targetPoint(icon);
+                        if (visible(input)) rendered = input;
+                        else {
+                            // eBay's rendered checkbox icon is the visible control.
+                            const wrapper = input.parentElement;
+                            const icon = input.nextElementSibling;
+                            if (!wrapper?.matches('span.checkbox') || !icon?.matches('span.checkbox__icon')
+                                || !control.contains(wrapper) || !visible(icon)) return false;
+                            rendered = icon;
+                        }
                     }
-                    return targetPoint(control);
+                    const hit = targetPoint(rendered);
+                    if (!hit) return false;
+                    // Focus only the verified, rendered link inside the document.
+                    // Do not raise the OS window, change tab visibility or follow its URL.
+                    if (!args.verifyOnly) control.focus({preventScroll: true});
+                    return document.activeElement === control ? hit : false;
                 }
                 control.click();
                 return true;
@@ -301,12 +308,12 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
                     or not all(isinstance(v, (int, float)) and not isinstance(v, bool)
                                and 0 <= v < 100000 for v in activated)):
                 raise RuntimeError("Rendered pricing control changed or is obscured")
-            # Pointer input on the already inspected tab follows the normal link
-            # interaction path. Never retry a click or navigate directly to its URL.
+            # Keyboard activation of the inspected link follows the normal link
+            # interaction path. Never retry activation or navigate directly to its URL.
             # Recheck the work gate and browser immediately before dispatch.
             _require_gate("AU")
             verify_recovery_browser(target)
-            from .native_browser_input import click_once, input_step
+            from .native_browser_input import activate_link_once, input_step
             read_only_args = {**args, "verifyOnly": True, "expectedPoint": activated}
             def confirm_before_press():
                 _require_gate("AU")
@@ -319,7 +326,7 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
                 if confirmed != activated:
                     raise RuntimeError("SOLD_POINT_RECHECK_FAILED")
             confirm_before_press()
-            click_once(session, activated, confirm_before_press=confirm_before_press, trace=trace)
+            activate_link_once(session, confirm_before_press=confirm_before_press, trace=trace)
             return
         if activated is not True:
             raise RuntimeError("Rendered pricing control changed or is obscured")
