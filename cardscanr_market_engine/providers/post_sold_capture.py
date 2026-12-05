@@ -20,6 +20,22 @@ _ARTIFACT_ROOT = Path(__file__).resolve().parents[2] / "reports" / "artifacts"
 _AUTHORITATIVE_CAPTURE_ROOT = _ARTIFACT_ROOT / "post_sold_captures"
 
 
+def configured_capture_storage_root() -> Path | None:
+    """Opt-in local absolute directory for complete capture evidence."""
+    raw = os.environ.get("CARDSCANR_CAPTURE_STORAGE_ROOT", "").strip()
+    if not raw:
+        return None
+    root = Path(raw)
+    if not root.is_absolute() or raw.startswith(("//", chr(92) * 2)):
+        raise ValueError("capture_storage_root_must_be_absolute_local_path")
+    return root
+
+
+def authoritative_capture_root() -> Path:
+    configured = configured_capture_storage_root()
+    return configured / "post_sold_captures" if configured is not None else _AUTHORITATIVE_CAPTURE_ROOT
+
+
 def _safe_path_token(value: str | None, *, fallback: str = "anon", max_len: int = 64) -> str:
     raw = str(value or "").strip() or fallback
     cleaned = "".join(c if c.isalnum() or c in "-_" else "_" for c in raw)
@@ -47,7 +63,7 @@ def resolve_authoritative_capture_html_path(
         elif not p.suffix:
             p = Path(str(p) + ".html")
         return p
-    root = Path(artifact_root) if artifact_root is not None else _AUTHORITATIVE_CAPTURE_ROOT
+    root = Path(artifact_root) if artifact_root is not None else authoritative_capture_root()
     ts = timestamp_utc or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     job = _safe_path_token(job_id, fallback="nojob")
     attempt = _safe_path_token(attempt_id, fallback="noattempt")
