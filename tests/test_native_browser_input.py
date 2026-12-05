@@ -103,3 +103,15 @@ def test_dedicated_chrome_launch_keeps_occluded_renderer_active(monkeypatch, tmp
     assert "--remote-debugging-port=9232" in args
     assert "--no-startup-window" in args
     assert not any(a.startswith(("--headless","--remote-allow-origins","--disable-web-security")) for a in args)
+
+
+def test_renderer_transport_failure_during_activation_is_local_hold():
+    from cardscanr_market_engine.providers.native_browser_input import require_renderer_ready, renderer_ready
+    from cardscanr_market_engine.native_local_fault_hold import local_fault_code
+    session=Mock(); session.evaluate.side_effect=ConnectionResetError("private socket detail")
+    with pytest.raises(ConnectionResetError):
+        renderer_ready(session)
+    with pytest.raises(RuntimeError,match="^NATIVE_PRICING_RENDERER_NOT_READY$") as error:
+        require_renderer_ready(session)
+    assert local_fault_code({"status":"failed","desktopNav":{"search":{"resultCode":str(error.value)}}})=="NATIVE_PRICING_RENDERER_NOT_READY"
+    session.call.assert_not_called()
