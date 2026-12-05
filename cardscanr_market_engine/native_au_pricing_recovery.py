@@ -371,6 +371,39 @@ def _matches_unsubmitted_budget_retry(
         return False
 
 
+def _verified_local_sold_stop(terminal: dict, *, prior: str, incident_id: str) -> bool:
+    """Only complete, recorded no-delivery evidence qualifies as a local UI stop.
+
+    An acknowledgement is not proof of delivery. Reject partial traces, any
+    document request, any observed pointer/click, marketplace response errors,
+    and every other failure class. This predicate grants no marketplace access.
+    """
+    from .providers.native_sold_trace import COUNTERS, FLAGS, safe_trace, recovery_diagnosis
+
+    if not isinstance(terminal, dict):
+        return False
+    trace = terminal.get("soldTrace")
+    if terminal != {
+        "attemptId": prior, "incidentId": incident_id, "status": "PROBE_FAILED_SAFE",
+        "navigationStage": "sold_result_verification",
+        "navigationCode": "WINDOWS_PRICING_PAGE_NOT_CONFIRMED",
+        "soldTrace": trace, "recoveryDiagnosis": "LOCAL_INPUT_DELIVERY_UNCONFIRMED",
+    } or not isinstance(trace, dict):
+        return False
+    if set(trace) != set(COUNTERS) | set(FLAGS) or safe_trace(trace) != trace:
+        return False
+    if any(type(trace[k]) is not int for k in COUNTERS) or any(type(trace[k]) is not bool for k in FLAGS):
+        return False
+    if (trace["traceReady"] is not True or any(trace[k] for k in FLAGS if k != "traceReady")
+            or trace["pressAcknowledged"] != 1 or trace["releaseAcknowledged"] != 1
+            or trace["polls"] < 3):
+        return False
+    if any(trace[k] != 0 for k in COUNTERS
+           if k not in {"pressAcknowledged", "releaseAcknowledged", "polls"}):
+        return False
+    return recovery_diagnosis(trace) == "LOCAL_INPUT_DELIVERY_UNCONFIRMED"
+
+
 def _obscured_submit_prior_card(
     prior: object, incident: dict, incident_id: str, price_key: str, availability: dict, *, now: datetime,
     historical_only: bool = False,
@@ -408,10 +441,12 @@ def _obscured_submit_prior_card(
             if not isinstance(old, str) or old == prior or not re.fullmatch(r"native-recovery-[0-9a-f]{64}", old):
                 return None
             claim["retryOf"] = old
-        if rows[0] != claim or rows[1] != {
+        if rows[0] != claim:
+            return None
+        if rows[1] != {
             "attemptId": prior, "incidentId": incident_id, "status": "PROBE_FAILED_SAFE",
             "navigationStage": "submit", "navigationCode": "Rendered pricing control changed or is obscured",
-        }:
+        } and not _verified_local_sold_stop(rows[1], prior=prior, incident_id=incident_id):
             return None
         context = json.loads(DEFAULT_CONTEXT_PATH.read_text(encoding="utf-8"))
         old_key = context.get("currentPriceKeyId")
