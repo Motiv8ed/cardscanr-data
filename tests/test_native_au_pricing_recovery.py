@@ -456,6 +456,7 @@ def test_fresh_homepage_requires_normal_signed_in_search_form(monkeypatch, case)
     if case == "missing_form": page["submit"] = False
     monkeypatch.setattr(recovery, "_verify_browser", lambda *_: None)
     monkeypatch.setattr(nav, "_read", lambda *_: ("fixture", page))
+    monkeypatch.setattr(nav, "renderer_ready_for_target", lambda _: True)
     if case == "challenge":
         def blocked(*_): raise RuntimeError("CHALLENGE_REQUIRED")
         monkeypatch.setattr(nav, "_check_page", blocked)
