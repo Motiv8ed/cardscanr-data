@@ -45,6 +45,9 @@ def test_preclaim_unresponsive_does_not_navigate(monkeypatch):
     assert preclaim_readiness()=="PRECLAIM_NATIVE_BROWSER_UNRESPONSIVE"
     monkeypatch.setattr(nav,"_read",lambda:("target",{"visibility":"hidden"}))
     monkeypatch.setattr(nav,"_check_page",lambda page,allow_blank:None)
+    monkeypatch.setattr(nav,"renderer_ready_for_target",lambda _:False)
+    assert preclaim_readiness()=="NATIVE_PRICING_RENDERER_NOT_READY"
+    monkeypatch.setattr(nav,"renderer_ready_for_target",lambda _:True)
     assert preclaim_readiness() is None
     def denied(page,allow_blank):raise RuntimeError("CHALLENGE_REQUIRED")
     monkeypatch.setattr(nav,"_check_page",denied)
