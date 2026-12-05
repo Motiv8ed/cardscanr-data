@@ -43,7 +43,7 @@ def main():
                         help="Allow bounded local-only blank Chrome startup before worker launch.")
     args = parser.parse_args()
     receipt = readiness()
-    if args.restore_missing_native and not receipt["ready"]:
+    if args.restore_missing_native:
         try:
             if resolved_ebay_browser_nav_mode() == "desktop_win32":
                 from cardscanr_market_engine.config import REPORTS_DIR
@@ -51,6 +51,13 @@ def main():
                 retry = restore_missing_browser(REPORTS_DIR / "runtime/native_pricing_local_fault_hold.json")
                 if retry.status == "ready":
                     receipt = readiness()
+                else:
+                    receipt = {"ready": False, "reason": retry.reason}
+                    # An unknown ownership failure or exhausted startup episode
+                    # must not be retried forever by repeated scheduled launches.
+                    from cardscanr_market_engine.native_local_fault_hold import LOCAL_CODES, persist_hold
+                    if retry.status == "held" and retry.reason in LOCAL_CODES:
+                        persist_hold(REPORTS_DIR / "runtime/native_pricing_local_fault_hold.json", retry.reason)
                 receipt["startupRetry"] = {"status": retry.status, "reason": retry.reason,
                                            "attempts": retry.attempts}
         except Exception:
