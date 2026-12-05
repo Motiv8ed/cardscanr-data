@@ -22,6 +22,20 @@ STARTUP_TIMEOUT = "Native Chrome listener did not start"
 RETRY_DELAYS = (2, 5)
 
 
+class StartupDeferred(RuntimeError):
+    """The guarded launch permission changed before process creation."""
+
+
+def launch_guard(hold_path):
+    if read_hold(hold_path) is not None:
+        raise StartupDeferred("PERSISTENT_LOCAL_HOLD")
+    gate = evaluate_ebay_browser_work_gate(market="AU")
+    if not gate.allowed or gate.availability_state != "HEALTHY" or gate.probe_in_flight:
+        raise StartupDeferred("MARKETPLACE_GATE_CLOSED")
+    if GamingResourcePauseController().should_block_new_jobs():
+        raise StartupDeferred("GAMING_RESOURCE_PAUSE")
+
+
 @dataclass(frozen=True)
 class StartupRetryResult:
     status: str
@@ -61,7 +75,10 @@ def restore_missing_browser(hold_path: Path, *, sleep=time.sleep) -> StartupRetr
         try:
             # The existing helper owns the browser lock and starts only its
             # dedicated verified profile and blank page. No external URL.
-            ensure_browser()
+            ensure_browser(before_launch=lambda: launch_guard(hold_path))
+        except StartupDeferred as exc:
+            reason = str(exc)
+            return StartupRetryResult("held" if reason == "PERSISTENT_LOCAL_HOLD" else "deferred", reason, attempts)
         except (TimeoutError, URLError):
             continue
         except RuntimeError as exc:
