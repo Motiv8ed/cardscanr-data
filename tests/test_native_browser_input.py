@@ -57,7 +57,7 @@ def test_activation_rechecks_without_scrolling_and_stops_on_change(monkeypatch,l
     checks=[c.args[1] for c in session.evaluate_function.call_args_list]
     assert "verifyOnly" not in checks[0]
     assert all(c["verifyOnly"] and c["expectedPoint"]==[12,34] for c in checks[1:])
-    assert [c.args[1]["type"] for c in session.call.call_args_list]==(["mouseMoved"] if expected else ["mouseMoved","mousePressed","mouseReleased"])
+    assert [c.args[1]["type"] for c in session.call.call_args_list]==([] if expected else ["rawKeyDown","keyUp"])
 
 
 def test_delayed_ack_has_bounded_wait_and_never_replays(monkeypatch):
@@ -71,3 +71,35 @@ def test_delayed_ack_has_bounded_wait_and_never_replays(monkeypatch):
     session.call.side_effect=call
     click_once(session,[12,34],confirm_before_press=lambda:None)
     assert sent==["mouseMoved","mousePressed","mouseReleased"]
+
+
+@pytest.mark.parametrize("failure", [None, "rawKeyDown", "keyUp"])
+def test_link_activation_is_single_and_never_replayed(failure):
+    from cardscanr_market_engine.providers.native_browser_input import activate_link_once
+    s=Mock(); guard=Mock(); sent=[]
+    def send(method, params, **kw):
+        assert method == "Input.dispatchKeyEvent"
+        assert params["key"] == "Enter" and params["code"] == "Enter"
+        assert guard.call_count == 1
+        sent.append(params["type"])
+        if failure == params["type"]:
+            raise TimeoutError()
+    s.call.side_effect=send
+    trace=Mock()
+    if failure:
+        with pytest.raises(RuntimeError,match="SOLD_INPUT_KEY_"):
+            activate_link_once(s,confirm_before_press=guard,trace=trace)
+    else:
+        activate_link_once(s,confirm_before_press=guard,trace=trace)
+    assert sent == (["rawKeyDown"] if failure=="rawKeyDown" else ["rawKeyDown","keyUp"])
+    assert [c.args[0] for c in trace.bump.call_args_list] == (
+        [] if failure=="rawKeyDown" else ["keyDownAcknowledged"] if failure=="keyUp"
+        else ["keyDownAcknowledged","keyUpAcknowledged"])
+
+
+def test_changed_link_focus_prevents_keyboard_dispatch():
+    from cardscanr_market_engine.providers.native_browser_input import activate_link_once
+    s=Mock()
+    with pytest.raises(RuntimeError, match="focus lost"):
+        activate_link_once(s,confirm_before_press=Mock(side_effect=RuntimeError("focus lost")))
+    s.call.assert_not_called()
