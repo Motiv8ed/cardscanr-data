@@ -42,6 +42,9 @@ def test_preclaim_unresponsive_does_not_navigate(monkeypatch):
     monkeypatch.setattr(nav,"_window",lambda pid:999)
     def timeout():raise TimeoutError()
     monkeypatch.setattr(nav,"_read",timeout)
+    assert preclaim_readiness()=="PRECLAIM_NATIVE_BROWSER_TRANSPORT_WAIT"
+    def unknown():raise RuntimeError("unexpected listener owner")
+    monkeypatch.setattr(nav,"_read",unknown)
     assert preclaim_readiness()=="PRECLAIM_NATIVE_BROWSER_UNRESPONSIVE"
     monkeypatch.setattr(nav,"_read",lambda:("target",{"visibility":"hidden"}))
     monkeypatch.setattr(nav,"_check_page",lambda page,allow_blank:None)
