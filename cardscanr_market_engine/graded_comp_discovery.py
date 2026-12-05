@@ -16,13 +16,13 @@ from .models import SoldComp
 _COMPANY = r"psa|bgs|cgc|sgc|ace"
 _GRADE = re.compile(
     rf"\b(?P<company>{_COMPANY})[ \-:]*(?:(?:gem\s+(?:mint|mt)|mint|pristine|nm[\- ]?mt)\s+)?"
-    r"(?P<grade>10|[1-9](?:\.5)?)(?![\d./])\b", re.I,
+    r"(?P<grade>10|[1-9](?:\.5)?)(?![\d./-])\b", re.I,
 )
 _SIGNAL = re.compile(rf"\b(?:{_COMPANY})\b|(?:\b(?:graded|slabbed|slabs?|gem\s+mint)\b)", re.I)
 _UNCERTAIN = re.compile(
     r"\b(?:candidate|worthy|potential|regrade|crossgrade|ungraded|raw|not\s+graded|"
     r"not\s+(?:psa|bgs|cgc|sgc|ace)|authentic\s+only|qualifier|"
-    r"oc|mc|mk|st|pd|of|or\s+better)\b|\?", re.I,
+    r"oc|mc|mk|st|pd|or\s+better)\b|\b(?:or|and)\s+(?:10|[1-9](?:\.5)?)\b|\?", re.I,
 )
 _TIER = re.compile(r"\b(?:black\s+label|gold\s+label|pristine|perfect)\b", re.I)
 _COMPANY_MENTION = re.compile(rf"\b({_COMPANY})(?=\b|\d)", re.I)
