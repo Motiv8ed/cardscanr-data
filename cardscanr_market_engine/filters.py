@@ -779,7 +779,7 @@ def score_comp(price_key: MarketPriceKey, comp: SoldComp) -> float:
     return _bounded_score(score)
 
 
-def _reject_reason(price_key: MarketPriceKey, comp: SoldComp) -> str | None:
+def _reject_reason(price_key: MarketPriceKey, comp: SoldComp, *, graded_bucket: str | None = None) -> str | None:
     normalized_evidence = _padded_normalized_evidence(comp)
     normalized_identity = _padded_normalized_identity(comp)
     if comp.currency.upper() != price_key.currency.upper():
@@ -812,7 +812,11 @@ def _reject_reason(price_key: MarketPriceKey, comp: SoldComp) -> str | None:
         return "oversized_or_jumbo"
     if NON_CARD_PRODUCT_RE.search(normalized_evidence):
         return "non_comparable_product"
-    if price_key.variant != "graded" and _is_graded_listing(normalized_evidence, comp.condition_text):
+    if graded_bucket is not None:
+        from .graded_comp_discovery import observe_grade
+        if observe_grade(comp).bucket != graded_bucket:
+            return "wrong_or_uncertain_grade"
+    elif price_key.variant != "graded" and _is_graded_listing(normalized_evidence, comp.condition_text):
         return "graded_for_raw_request"
     if price_key.variant not in {"sealed", "product"} and _contains_any(
         normalized_evidence, REJECTION_PATTERNS["sealed_product"]
@@ -889,10 +893,10 @@ def _exact_card_match_for_evaluated(item: EvaluatedComp) -> bool:
     return item.match_score >= 0.85
 
 
-def filter_comps(price_key: MarketPriceKey, comps: list[SoldComp]) -> list[EvaluatedComp]:
+def filter_comps(price_key: MarketPriceKey, comps: list[SoldComp], *, graded_bucket: str | None = None) -> list[EvaluatedComp]:
     evaluated: list[EvaluatedComp] = []
     for comp in comps:
-        rejection_reason = _reject_reason(price_key, comp)
+        rejection_reason = _reject_reason(price_key, comp, graded_bucket=graded_bucket)
         metadata = dict(comp.raw_metadata)
         # Record grade evidence separately, without changing estimate eligibility.
         # Never trust an incoming provider-supplied grade bucket.
