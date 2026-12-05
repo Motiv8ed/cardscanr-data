@@ -95,21 +95,24 @@ def test_unknown_or_restricted_page_never_restarted(setup, reason):
 def test_wrong_listener_no_second_launch(setup):
     setup.launch.side_effect = RuntimeError("Port 9232 has an unexpected or unverifiable owner")
     assert setup.run() == retry.StartupRetryResult("held", "PRECLAIM_NATIVE_BROWSER_UNRESPONSIVE", 1)
-    setup.launch.assert_called_once_with()
+    assert setup.launch.call_count == 1
+    assert callable(setup.launch.call_args.kwargs['before_launch'])
 
 
 def test_gate_changes_during_local_retry(setup):
     setup.launch.side_effect = TimeoutError()
     setup.gate.side_effect = [setup.gate.return_value, SimpleNamespace(allowed=False, availability_state="COOLDOWN", probe_in_flight=False)]
     assert setup.run().status == "deferred"
-    setup.launch.assert_called_once_with()
+    assert setup.launch.call_count == 1
+    assert callable(setup.launch.call_args.kwargs['before_launch'])
 
 
 def test_gate_changes_after_start(setup):
     setup.read.side_effect = [retry.MISSING, None]
     setup.gate.side_effect = [setup.gate.return_value, SimpleNamespace(allowed=False, availability_state="CHALLENGE_REQUIRED", probe_in_flight=False)]
     assert setup.run().status == "deferred"
-    setup.launch.assert_called_once_with()
+    assert setup.launch.call_count == 1
+    assert callable(setup.launch.call_args.kwargs['before_launch'])
 
 
 @pytest.mark.parametrize("block", ["GAMING_RESOURCE_PAUSE", "MARKETPLACE_GATE_CLOSED", "PERSISTENT_LOCAL_HOLD"])
