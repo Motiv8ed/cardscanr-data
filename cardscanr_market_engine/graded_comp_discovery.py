@@ -86,9 +86,9 @@ def group_graded_candidates(comps: list[SoldComp]) -> tuple[dict[str, list[SoldC
         if observation.status == "review":
             review.append(rows[0])
         elif observation.bucket is not None:
-            # Conflicting prices, currencies or sale dates cannot be deduplicated
-            # into a supposedly reliable sale.
-            if len({(r.sold_price, r.currency, r.sold_date, r.title, r.condition_text) for r in rows}) != 1:
+            # Require identical sale evidence, including shipping, URL and metadata.
+            # Conflicts must not depend on which observation appears first.
+            if any(row != rows[0] for row in rows[1:]):
                 review.extend(rows)
             else:
                 groups[observation.bucket].append(rows[0])
