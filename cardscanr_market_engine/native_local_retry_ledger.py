@@ -85,3 +85,12 @@ class LocalRetryLedger:
             self.attempts = 0
             self.next_at = None
             self._save()
+
+
+def pending_episode(hold_path: Path) -> bool:
+    """Read-only hint; malformed state must be inspected and fail closed."""
+    path = ledger_path(hold_path)
+    try:
+        return LocalRetryLedger.load(path).attempts > 0
+    except Exception:
+        return True
