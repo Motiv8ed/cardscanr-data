@@ -62,7 +62,17 @@ _CONTROLS = r"""
 """
 _CHALLENGE_UI = "(" + CHALLENGE_UI_JS + ")()"
 _STATE = "(() => {" + _CONTROLS + r"""
-    return {url: location.href, title: document.title, body: document.body?.innerText.slice(0, 60000) || '',
+    // Read only the browser's current top-level navigation timing. A missing
+    // responseStatus, URL mismatch or cached response is not service evidence.
+    const entries = performance.getEntriesByType('navigation');
+    const entry = entries.length === 1 ? entries[0] : null;
+    const responseObservation = {sameDocument: !!entry && entry.name === location.href,
+        status: entry?.responseStatus ?? null,
+        networkTransfer: !!entry && entry.transferSize > 0,
+        noRedirect: !!entry && entry.redirectCount === 0,
+        noServiceWorker: !!entry && entry.workerStart === 0,
+        topLevel: window === window.top};
+    return {responseObservation, url: location.href, title: document.title, body: document.body?.innerText.slice(0, 60000) || '',
         field: !!field, query: field?.value, form: field?.form?.action, method: field?.form?.method,
         submit: !!controls.submit, knownSearchPromo: !!appPromoClose(),
         submitReachable: !!point(controls.submit), fieldReachable: !!point(field),
@@ -365,6 +375,14 @@ def _require_gate(market: str) -> None:
         raise RuntimeError("MARKETPLACE_WORK_GATE_BLOCKED")
 
 
+class ObservedMarketplacePageError(RuntimeError):
+    """Carry privacy-bounded evidence from the exact refused document."""
+    def __init__(self, code: str, state: dict):
+        from .native_response_evidence import observe_response
+        super().__init__(code)
+        self.response_evidence = observe_response(state, code)
+
+
 def _check_page(state: dict, *, allow_blank: bool = False) -> None:
     from .ebay_browser_provider import classify_browser_page_state
 
@@ -373,12 +391,12 @@ def _check_page(state: dict, *, allow_blank: bool = False) -> None:
         url=url, title=title, body_text=body, challenge_ui=state.get("challengeUi"),
     )["outcome"]
     if classification == "authentication_required":
-        raise RuntimeError("EBAY_AUTH_REQUIRED")
+        raise ObservedMarketplacePageError("EBAY_AUTH_REQUIRED", state)
     if (is_marketplace_gate_page(url, title=title, body=body)
             or classification in {"challenge_detected", "access_blocked", "ambiguous_security_state"}):
-        raise RuntimeError("CHALLENGE_REQUIRED")
+        raise ObservedMarketplacePageError("CHALLENGE_REQUIRED", state)
     if "error page" in title.lower() or "/error" in urlsplit(url).path.lower():
-        raise RuntimeError("TEMPORARY_EBAY_SERVER_FAILURE")
+        raise ObservedMarketplacePageError("TEMPORARY_EBAY_SERVER_FAILURE", state)
     if not _origin(url) and not (allow_blank and url == "about:blank"):
         raise RuntimeError("UNEXPECTED_PRICING_ORIGIN")
 
@@ -550,6 +568,8 @@ def navigate_query_to_sold(
     except Exception as exc:
         error = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
         search["resultCode"] = error
+        if isinstance(exc, ObservedMarketplacePageError):
+            search["responseEvidence"] = exc.response_evidence
         return result(error)
     finally:
         if trace is not None:
