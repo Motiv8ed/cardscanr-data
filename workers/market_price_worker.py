@@ -589,7 +589,7 @@ def run_worker_loop(
                 # is required before the first post-pause claim, and every later claim.
                 if not GamingResourcePauseController().should_block_new_jobs():
                     local_hold = preclaim_readiness()
-                    if local_hold == "NATIVE_PRICING_BROWSER_NOT_READY":
+                    if local_hold in {"NATIVE_PRICING_BROWSER_NOT_READY", "PRECLAIM_NATIVE_BROWSER_TRANSPORT_WAIT"}:
                         from cardscanr_market_engine.native_pricing_startup_retry import restore_missing_browser
                         recovery = restore_missing_browser(local_hold_path, sleep=sleep_func)
                         logger(f"[market-engine] LOCAL_STARTUP_RETRY status={recovery.status} attempts={recovery.attempts} reason={recovery.reason}")
