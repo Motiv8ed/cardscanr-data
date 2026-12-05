@@ -234,7 +234,10 @@ def build_challenge_incident_evidence(
     )
     direct = nav_direct or any(row["directGateEvidence"] for row in scanned)
     code_only = bool(codes) and not direct
+    from .providers.native_response_evidence import safe_response_observation
+    response = safe_response_observation(nav.get("responseEvidence"))
     return {
+        **({"nativeResponseEvidence": response} if response is not None else {}),
         "schema": EVIDENCE_SCHEMA,
         "failureCategory": category if category in (
             "CHALLENGE_REQUIRED", "AUTH_REQUIRED", "TRANSIENT_EBAY",
