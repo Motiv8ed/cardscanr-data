@@ -183,12 +183,16 @@ def _ensure_background_window(browser_socket: str) -> None:
         session.close()
 
 
-def ensure_browser() -> dict:
+def ensure_browser(*, before_launch=None) -> dict:
     with browser_lock():
         owner = listener_owner()
         proc = None
         if owner is None:
-            proc = subprocess.Popen(_launch_args(), creationflags=subprocess.CREATE_NO_WINDOW)
+            args = _launch_args()
+            # Recheck caller-specific permission after blocking listener inventory.
+            if before_launch is not None:
+                before_launch()
+            proc = subprocess.Popen(args, creationflags=subprocess.CREATE_NO_WINDOW)
         try:
             deadline = time.monotonic() + 25
             while time.monotonic() < deadline:
