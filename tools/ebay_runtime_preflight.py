@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Fail-closed local pricing startup check; never launches a browser or navigates."""
+"""Fail-closed startup check; explicit native restore flag permits only local blank Chrome startup."""
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -37,7 +38,23 @@ def readiness():
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--restore-missing-native", action="store_true",
+                        help="Allow bounded local-only blank Chrome startup before worker launch.")
+    args = parser.parse_args()
     receipt = readiness()
+    if args.restore_missing_native and not receipt["ready"]:
+        try:
+            if resolved_ebay_browser_nav_mode() == "desktop_win32":
+                from cardscanr_market_engine.config import REPORTS_DIR
+                from cardscanr_market_engine.native_pricing_startup_retry import restore_missing_browser
+                retry = restore_missing_browser(REPORTS_DIR / "runtime/native_pricing_local_fault_hold.json")
+                if retry.status == "ready":
+                    receipt = readiness()
+                receipt["startupRetry"] = {"status": retry.status, "reason": retry.reason,
+                                           "attempts": retry.attempts}
+        except Exception:
+            receipt = {"ready": False, "reason": "local_startup_retry_failed"}
     print(json.dumps(receipt))
     return 0 if receipt["ready"] else 1
 
