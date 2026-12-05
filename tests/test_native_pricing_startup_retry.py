@@ -28,7 +28,8 @@ def setup(monkeypatch, tmp_path):
 def test_missing_browser_recovers_once(setup):
     setup.read.side_effect = [retry.MISSING, None]
     assert setup.run() == retry.StartupRetryResult("ready", None, 1)
-    setup.launch.assert_called_once_with()
+    assert setup.launch.call_count == 1
+    assert callable(setup.launch.call_args.kwargs['before_launch'])
     setup.sleep.assert_not_called()
 
 
@@ -109,3 +110,36 @@ def test_gate_changes_after_start(setup):
     setup.gate.side_effect = [setup.gate.return_value, SimpleNamespace(allowed=False, availability_state="CHALLENGE_REQUIRED", probe_in_flight=False)]
     assert setup.run().status == "deferred"
     setup.launch.assert_called_once_with()
+
+
+@pytest.mark.parametrize("block", ["GAMING_RESOURCE_PAUSE", "MARKETPLACE_GATE_CLOSED", "PERSISTENT_LOCAL_HOLD"])
+def test_launch_guard_refuses_changed_permission(setup, block):
+    def guarded_launch(*, before_launch):
+        if block == "GAMING_RESOURCE_PAUSE":
+            setup.paused.return_value = True
+        elif block == "MARKETPLACE_GATE_CLOSED":
+            setup.gate.return_value.allowed = False
+        else:
+            setup.hold.return_value = "SOLD_INPUT_PRESS_TIMEOUT"
+        before_launch()
+        pytest.fail("launch after permission changed")
+    setup.launch.side_effect = guarded_launch
+    result = setup.run()
+    assert result.reason == block
+    assert result.status == ("held" if block == "PERSISTENT_LOCAL_HOLD" else "deferred")
+
+
+def test_browser_launch_callback_runs_after_inventory(monkeypatch):
+    from contextlib import nullcontext
+    from cardscanr_market_engine import native_windows_pricing_browser as browser
+    order = []
+    monkeypatch.setattr(browser, "browser_lock", nullcontext)
+    monkeypatch.setattr(browser, "listener_owner", lambda: order.append("inventory"))
+    monkeypatch.setattr(browser, "_launch_args", lambda: ["fixture-chrome"])
+    monkeypatch.setattr(browser.subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected process creation"))
+    def refuse():
+        order.append("guard")
+        raise retry.StartupDeferred("GAMING_RESOURCE_PAUSE")
+    with pytest.raises(retry.StartupDeferred):
+        browser.ensure_browser(before_launch=refuse)
+    assert order == ["inventory", "guard"]
