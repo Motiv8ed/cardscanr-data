@@ -73,5 +73,11 @@ def renderer_ready(session) -> bool:
 
 
 def require_renderer_ready(session) -> None:
-    if not renderer_ready(session):
-        raise RuntimeError("NATIVE_PRICING_RENDERER_NOT_READY")
+    try:
+        ready = renderer_ready(session)
+    except OSError:
+        # A socket failure after a claim must enter the same local fault hold.
+        # Preclaim callers still distinguish a transport failure from occlusion.
+        ready = False
+    if not ready:
+        raise RuntimeError("NATIVE_PRICING_RENDERER_NOT_READY") from None
