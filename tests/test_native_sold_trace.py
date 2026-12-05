@@ -105,10 +105,16 @@ def test_real_cdp_passive_click_and_document_trace(mode, monkeypatch):
                 assert (before.x,before.y)==(after.x,after.y), 'Cursor changed during acceptance test; rerun when idle'
                 data=trace.finish();trace=None
                 assert data['traceReady'] and not data['traceIncomplete']
-                assert data['pressAcknowledged']==1 and data['releaseAcknowledged']==1
-                assert data['anyPointerDown']==1 and data['anyPointerUp']==1 and data['anyTrustedClick']==1
+                if off_target:
+                    assert data['pressAcknowledged']==1 and data['releaseAcknowledged']==1
+                    assert data['anyPointerDown']==1 and data['anyPointerUp']==1
+                else:
+                    assert data['keyDownAcknowledged']==1 and data['keyUpAcknowledged']==1
+                    assert data['trustedKeyDown']==1
+                    assert data['anyPointerDown']==0 and data['anyPointerUp']==0
+                assert data['anyTrustedClick']==1
                 assert data['trustedClick']==int(not off_target)
-                assert data['pointerDown']==int(not off_target) and data['pointerUp']==int(not off_target)
+                assert data['pointerDown']==0 and data['pointerUp']==0
                 assert data['offTargetClick']==int(off_target)
                 assert bool(data['documentRequests']) == (not prevented and not off_target)
                 assert data['clickBubble']==int(not off_target) and bool(data['clickPrevented']) is prevented
@@ -131,3 +137,12 @@ def test_supervisor_diagnosis(changes, expected):
     from cardscanr_market_engine.providers.native_sold_trace import recovery_diagnosis
     trace = dict(traceReady=True, traceIncomplete=False, pressAcknowledged=1, releaseAcknowledged=1, anyPointerDown=0, anyPointerUp=0, anyTrustedClick=0, documentRequests=0, polls=68)
     assert recovery_diagnosis({**trace, **changes}) == expected
+
+
+def test_keyboard_ack_without_delivery_is_not_success():
+    from cardscanr_market_engine.providers.native_sold_trace import recovery_diagnosis
+    trace = dict(traceReady=True, traceIncomplete=False, keyDownAcknowledged=1,
+                 keyUpAcknowledged=1, trustedKeyDown=0, anyTrustedClick=0,
+                 documentRequests=0, polls=10)
+    assert recovery_diagnosis(trace) == "LOCAL_KEY_INPUT_DELIVERY_UNCONFIRMED"
+    assert recovery_diagnosis({**trace, "documentRequests":1}) == "DOCUMENT_NAVIGATION_REVIEW_REQUIRED"
