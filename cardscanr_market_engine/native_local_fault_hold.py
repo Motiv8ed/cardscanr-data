@@ -59,6 +59,8 @@ def persist_hold(path: Path, code: str) -> None:
 
 def preclaim_readiness() -> str | None:
     """Read existing dedicated browser only. No launch, input, focus or navigation."""
+    from urllib.error import URLError
+    from websocket import WebSocketTimeoutException
     from .native_windows_pricing_browser import listener_owner, require_active_console_session, browser_lock
     from .providers.desktop_win32_ebay_nav import _window, _read, _check_page, _require_known_tab_state, renderer_ready_for_target
     try:
@@ -78,6 +80,9 @@ def preclaim_readiness() -> str | None:
             if not renderer_ready_for_target(target):
                 return "NATIVE_PRICING_RENDERER_NOT_READY"
             if listener_owner()!=pid:return "NATIVE_PRICING_BROWSER_OWNER_CHANGED"
+    except (TimeoutError, ConnectionError, URLError, WebSocketTimeoutException):
+        # The failure happened during read-only local CDP inspection; no claim or input.
+        return "PRECLAIM_NATIVE_BROWSER_TRANSPORT_WAIT"
     except Exception:
         return "PRECLAIM_NATIVE_BROWSER_UNRESPONSIVE"
     return None
