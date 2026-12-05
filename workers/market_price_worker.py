@@ -589,6 +589,20 @@ def run_worker_loop(
                 # is required before the first post-pause claim, and every later claim.
                 if not GamingResourcePauseController().should_block_new_jobs():
                     local_hold = preclaim_readiness()
+                    if local_hold in {"NATIVE_PRICING_BROWSER_NOT_READY", "PRECLAIM_NATIVE_BROWSER_TRANSPORT_WAIT"}:
+                        from cardscanr_market_engine.native_pricing_startup_retry import restore_missing_browser
+                        recovery = restore_missing_browser(local_hold_path, sleep=sleep_func)
+                        logger(f"[market-engine] LOCAL_STARTUP_RETRY status={recovery.status} attempts={recovery.attempts} reason={recovery.reason}")
+                        if recovery.status == "deferred":
+                            _emit_gated_heartbeat(runner, config, cycle=cycle, started_at=started_at,
+                                state="local_startup_wait", reason=recovery.reason,
+                                mode=_heartbeat_gate_mode(continuous=continuous, operation_mode=operation_mode), logger=logger)
+                            if last_cycle:
+                                return 0
+                            sleep_func(max(poll_seconds, 30))
+                            continue
+                        local_hold = (read_hold(local_hold_path) or "PRECLAIM_NATIVE_BROWSER_UNRESPONSIVE"
+                                      if recovery.reason == "PERSISTENT_LOCAL_HOLD" else recovery.reason)
                     if local_hold == "NATIVE_PRICING_RENDERER_NOT_READY":
                         # Temporary occlusion is not a marketplace incident or a
                         # persistent fault. No queue claim or provider call here.
@@ -600,7 +614,7 @@ def run_worker_loop(
                             return 0
                         sleep_func(max(poll_seconds, 15))
                         continue
-                    if local_hold:
+                    if local_hold and read_hold(local_hold_path) is None:
                         persist_hold(local_hold_path, local_hold)
             if local_hold:
                 # Request a reviewed probe only by tightening an otherwise healthy gate.
