@@ -85,3 +85,56 @@ def test_exact_failed_document_survives_wait_error(monkeypatch):
         nav._wait("fixture-target", lambda state: False, timeout=1)
     assert error.value.response_evidence["responseStatus"] == 503
     assert error.value.response_evidence["qualifiedObservation"] is True
+
+
+def test_provider_diagnostics_sanitization_preserves_compact_evidence():
+    from cardscanr_market_engine.providers.errors import sanitize_provider_diagnostics
+    result = observe_response(page(), "TEMPORARY_EBAY_SERVER_FAILURE")
+    sanitized = sanitize_provider_diagnostics({"desktopNav": {"search": {"responseEvidence": result}}})
+    evidence = build_challenge_incident_evidence(sanitized, category="TRANSIENT_EBAY")
+    assert evidence["nativeResponseEvidence"] == result
+
+
+def test_real_chrome_local_document_response_observation():
+    """Exercise the actual snapshot JS against loopback only, never the pricing profile."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from playwright.sync_api import sync_playwright
+    from cardscanr_market_engine.providers.desktop_win32_ebay_nav import _STATE
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            status = {"/service": 503, "/rate": 429}.get(self.path, 200)
+            body = b"<html><title>Local fixture</title><body>Fixture response</body></html>"
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(channel="chrome", headless=True)
+            try:
+                tab = browser.new_page()
+                for path, expected in (("/service", 503), ("/rate", 429)):
+                    response = tab.goto(f"http://127.0.0.1:{server.server_port}{path}", wait_until="load")
+                    assert response.status == expected
+                    state = tab.evaluate(_STATE)
+                    assert state["responseObservation"]["status"] == expected
+                    assert all(state["responseObservation"][k] is True for k in CHECKS)
+                    # Even a real loopback 503 cannot qualify as an AU observation.
+                    assert not observe_response(state, "TEMPORARY_EBAY_SERVER_FAILURE")["qualifiedObservation"]
+            finally:
+                browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
