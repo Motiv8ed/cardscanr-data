@@ -85,3 +85,16 @@ def test_stale_sales_are_historical_only():
 def test_wrong_grade_does_not_enter_explicit_bucket():
     rows = filter_comps(KEY, [sale(1, "PSA 9"), sale(2, "raw")], graded_bucket="PSA:10:standard")
     assert all(r.rejection_reason == "wrong_or_uncertain_grade" for r in rows)
+
+
+@pytest.mark.parametrize("changes", [
+    {"shipping_price": 10, "total_price": 110},
+    {"listing_url": "https://example.test/itm/1"},
+    {"raw_metadata": {"soldPriceObscured": True}},
+    {"raw_metadata": {"priceRangeListing": True}},
+])
+def test_conflicting_duplicate_sale_evidence_is_rejected_in_either_order(changes):
+    a = sale(1, "PSA 10")
+    b = replace(a, **changes)
+    assert preview([a, b]) == []
+    assert preview([b, a]) == []
