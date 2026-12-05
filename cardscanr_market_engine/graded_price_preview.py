@@ -13,7 +13,8 @@ import re
 from urllib.parse import urlsplit
 
 from .config import MarketEngineConfig
-from .filters import filter_comps
+from .filters import (filter_comps, _padded_normalized_identity, _collector_number_match_info,
+                      _set_identity_match_info, _card_name_matches, NON_HOLO_RE)
 from .fingerprints import fingerprint_from_price_key, normalize_market_variant
 from .graded_comp_discovery import group_graded_candidates
 from .models import MarketPriceKey, PricingStats, SoldComp
@@ -73,6 +74,7 @@ def preview_graded_prices(key: MarketPriceKey, comps: list[SoldComp], *,
             if _valid_sale(row, now)
             and not PRINT_AMBIGUITY.search(row.title + " " + row.condition_text)
             and not PRINT_AMBIGUITY.search(str(row.raw_metadata.get("rawTextSnippet") or ""))
+            and (variant != "non_holo" or NON_HOLO_RE.search(row.title.lower()))
         ]
         # Never change the underlying physical variant. The condition contains
         # the complete grader/grade/tier identity in the existing fingerprint.
@@ -83,9 +85,9 @@ def preview_graded_prices(key: MarketPriceKey, comps: list[SoldComp], *,
         strict = [
             replace(item, included_in_estimate=False, rejection_reason="weak_graded_identity")
             if item.included_in_estimate and (
-                item.comp.raw_metadata.get("collector_number_match_quality") != "full"
-                or not item.comp.raw_metadata.get("set_name_match")
-                or not item.comp.raw_metadata.get("card_name_match")
+                _collector_number_match_info(key, _padded_normalized_identity(item.comp))["quality"] != "full"
+                or not _set_identity_match_info(key, _padded_normalized_identity(item.comp))["matches"]
+                or not _card_name_matches(key, _padded_normalized_identity(item.comp))
             ) else item for item in evaluated
         ]
         stats = calculate_pricing_stats(strict, now=now, config=config)
