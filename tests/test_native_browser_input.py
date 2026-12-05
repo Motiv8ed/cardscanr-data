@@ -91,3 +91,15 @@ def test_renderer_not_ready_stops_sold_before_any_input(monkeypatch):
     with pytest.raises(RuntimeError,match="NATIVE_PRICING_RENDERER_NOT_READY"):
         nav._activate_control("target",{"url":"fixture"},"sold")
     session.call.assert_not_called()
+
+
+def test_dedicated_chrome_launch_keeps_occluded_renderer_active(monkeypatch, tmp_path):
+    from cardscanr_market_engine import native_windows_pricing_browser as chrome
+    monkeypatch.setattr(chrome,"profile_dir",lambda:tmp_path.resolve())
+    monkeypatch.setattr(chrome,"_executable",lambda:tmp_path/"chrome.exe")
+    args=chrome._launch_args()
+    assert args.count("--disable-backgrounding-occluded-windows")==1
+    assert "--remote-debugging-address=127.0.0.1" in args
+    assert "--remote-debugging-port=9232" in args
+    assert "--no-startup-window" in args
+    assert not any(a.startswith(("--headless","--remote-allow-origins","--disable-web-security")) for a in args)
