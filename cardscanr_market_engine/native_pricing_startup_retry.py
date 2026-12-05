@@ -23,6 +23,16 @@ TRANSPORT_WAIT = "PRECLAIM_NATIVE_BROWSER_TRANSPORT_WAIT"
 STARTUP_TIMEOUT = "Native Chrome listener did not start"
 
 
+class StartupDeferred(RuntimeError):
+    """The guarded launch permission changed before process creation."""
+
+
+def launch_guard(hold_path):
+    reason = _blocked_reason(hold_path)
+    if reason:
+        raise StartupDeferred(reason)
+
+
 @dataclass(frozen=True)
 class StartupRetryResult:
     status: str
@@ -96,7 +106,9 @@ def _restore(hold_path, ledger, *, sleep, now):
             return StartupRetryResult("held", MISSING, attempts)
         attempts += 1
         try:
-            ensure_browser()
+            ensure_browser(before_launch=lambda: launch_guard(hold_path))
+        except StartupDeferred as exc:
+            return _blocked_result(str(exc), attempts)
         except (TimeoutError, URLError):
             ledger.failed(now())
             continue
