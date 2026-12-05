@@ -45,7 +45,7 @@ def main():
     receipt = readiness()
     if args.restore_missing_native and not receipt["ready"]:
         try:
-            if resolved_ebay_browser_nav_mode() == "desktop_win32":
+            if resolved_ebay_browser_nav_mode() in {"desktop_win32", "desktop", "real_desktop"}:
                 from cardscanr_market_engine.config import REPORTS_DIR
                 from cardscanr_market_engine.native_pricing_startup_retry import restore_missing_browser
                 retry = restore_missing_browser(REPORTS_DIR / "runtime/native_pricing_local_fault_hold.json")
