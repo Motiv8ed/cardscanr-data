@@ -3,9 +3,9 @@ No navigation, retry, request interception, raw URLs, page text or headers retai
 """
 from urllib.parse import urlsplit, parse_qs
 
-COUNTERS = ("pointerDown", "pointerUp", "trustedClick", "clickBubble", "clickPrevented", "anyPointerDown", "anyPointerUp", "anyTrustedClick", "offTargetPointerDown", "offTargetPointerUp", "offTargetClick", "pressAcknowledged", "releaseAcknowledged", "documentRequests", "soldRequests", "redirects", "documentResponses", "documentCommits", "soldCommits", "failedDocuments", "soldObserved", "verifiedObserved", "polls")
+COUNTERS = ("pointerDown", "pointerUp", "trustedClick", "clickBubble", "clickPrevented", "anyPointerDown", "anyPointerUp", "anyTrustedClick", "offTargetPointerDown", "offTargetPointerUp", "offTargetClick", "pressAcknowledged", "releaseAcknowledged", "documentRequests", "soldRequests", "redirects", "documentResponses", "documentCommits", "soldCommits", "failedDocuments", "soldObserved", "verifiedObserved", "polls", "keyDownAcknowledged", "keyUpAcknowledged", "trustedKeyDown", "trustedKeyUp")
 FLAGS = ("traceReady", "traceIncomplete", "http403", "http429", "http5xx")
-EVENT_COUNTERS = frozenset(COUNTERS[:11])
+EVENT_COUNTERS = frozenset(COUNTERS[:11]) | {"trustedKeyDown", "trustedKeyUp"}
 BINDING = "cardscanrNativeSoldTrace"
 WORLD = "cardscanr-native-sold-observer"
 EVENT_SCRIPT = r"""(() => {
@@ -22,6 +22,11 @@ EVENT_SCRIPT = r"""(() => {
             if (!e.isTrusted) return;
             emit(any);
             emit(matches(e) ? name : miss);
+        }, {capture:true, passive:true, signal:controller.signal});
+    }
+    for (const [type, name] of [['keydown','trustedKeyDown'], ['keyup','trustedKeyUp']]) {
+        window.addEventListener(type, e => {
+            if (e.key === 'Enter' && matches(e)) emit(name);
         }, {capture:true, passive:true, signal:controller.signal});
     }
     window.addEventListener('click', e => {
@@ -126,6 +131,10 @@ def recovery_diagnosis(raw):
         return "DOCUMENT_NAVIGATION_REVIEW_REQUIRED"
     if trace.get("anyTrustedClick", 0) > 0:
         return "CLICK_WITHOUT_DOCUMENT_NAVIGATION"
+    if (trace.get("keyDownAcknowledged") == 1 and trace.get("keyUpAcknowledged") == 1
+            and trace.get("trustedKeyDown") == 0 and trace.get("anyTrustedClick") == 0
+            and trace.get("documentRequests") == 0 and trace.get("polls", 0) >= 3):
+        return "LOCAL_KEY_INPUT_DELIVERY_UNCONFIRMED"
     if (trace.get("pressAcknowledged") == 1 and trace.get("releaseAcknowledged") == 1
             and all(trace.get(k) == 0 for k in ("anyPointerDown", "anyPointerUp", "anyTrustedClick", "documentRequests"))
             and trace.get("polls", 0) >= 3):
