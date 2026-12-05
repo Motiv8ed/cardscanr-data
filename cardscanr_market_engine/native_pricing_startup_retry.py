@@ -16,7 +16,7 @@ from .native_local_fault_hold import preclaim_readiness, read_hold
 from .native_windows_pricing_browser import ensure_browser
 
 MISSING = "NATIVE_PRICING_BROWSER_NOT_READY"
-WAIT = "NATIVE_PRICING_RENDERER_NOT_READY"
+TRANSPORT_WAIT = "PRECLAIM_NATIVE_BROWSER_TRANSPORT_WAIT"
 # Only these exact startup failures have a known local, pre-navigation origin.
 STARTUP_TIMEOUT = "Native Chrome listener did not start"
 RETRY_DELAYS = (2, 5)
@@ -36,6 +36,7 @@ def restore_missing_browser(hold_path: Path, *, sleep=time.sleep) -> StartupRetr
     A refusal or unknown ownership failure never authorizes a restart.
     """
     attempts = 0
+    last_reason = MISSING
     for delay in (0, *RETRY_DELAYS):
         if delay:
             sleep(delay)
@@ -50,6 +51,10 @@ def restore_missing_browser(hold_path: Path, *, sleep=time.sleep) -> StartupRetr
         reason = preclaim_readiness()
         if reason is None:
             return StartupRetryResult("ready", None, attempts)
+        last_reason = reason
+        if reason == TRANSPORT_WAIT:
+            # Only re-read the same local runtime; no restart or input.
+            continue
         if reason != MISSING:
             return StartupRetryResult("held", reason, attempts)
         attempts += 1
@@ -76,6 +81,7 @@ def restore_missing_browser(hold_path: Path, *, sleep=time.sleep) -> StartupRetr
             if GamingResourcePauseController().should_block_new_jobs():
                 return StartupRetryResult("deferred", "GAMING_RESOURCE_PAUSE", attempts)
             return StartupRetryResult("ready", None, attempts)
-        if reason != MISSING:
+        last_reason = reason
+        if reason not in {MISSING, TRANSPORT_WAIT}:
             return StartupRetryResult("held", reason, attempts)
-    return StartupRetryResult("held", MISSING, attempts)
+    return StartupRetryResult("held", "PRECLAIM_NATIVE_BROWSER_UNRESPONSIVE" if last_reason == TRANSPORT_WAIT else MISSING, attempts)
