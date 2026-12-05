@@ -42,3 +42,24 @@ def click_once(session, point, *, confirm_before_press, trace=None):
     if trace is not None:
         trace.bump("releaseAcknowledged")
     time.sleep(0.03)
+
+def activate_link_once(session, *, confirm_before_press, trace=None):
+    """Activate an already focused, independently verified link with Enter.
+
+    This is one normal keyboard activation, not a pointer retry or URL
+    navigation. The caller must verify the same rendered link and gate
+    immediately before the keydown. Never resend an uncertain key event.
+    """
+    confirm_before_press()
+    key = {"key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13,
+           "nativeVirtualKeyCode": 13}
+    input_step("KEY_DOWN", lambda: session.call(
+        "Input.dispatchKeyEvent", {"type": "rawKeyDown", **key},
+        timeout=INPUT_ACK_TIMEOUT_SECONDS))
+    if trace is not None:
+        trace.bump("keyDownAcknowledged")
+    input_step("KEY_UP", lambda: session.call(
+        "Input.dispatchKeyEvent", {"type": "keyUp", **key},
+        timeout=INPUT_ACK_TIMEOUT_SECONDS))
+    if trace is not None:
+        trace.bump("keyUpAcknowledged")
