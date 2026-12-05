@@ -54,7 +54,7 @@ def test_real_cdp_passive_click_and_document_trace(mode, monkeypatch):
     try:
         with tempfile.TemporaryDirectory(prefix='cardscanr-sold-trace-') as directory:
             root=Path(directory)
-            proc=subprocess.Popen([str(chrome),'--remote-debugging-port=0',f'--user-data-dir={root}','--no-first-run','--disable-background-networking','--disable-sync','--disable-component-update','--no-startup-window'], creationflags=subprocess.CREATE_NO_WINDOW)
+            proc=subprocess.Popen([str(chrome),'--remote-debugging-port=0',f'--user-data-dir={root}','--no-first-run','--disable-background-networking','--disable-sync','--disable-component-update','--disable-backgrounding-occluded-windows','--no-startup-window'], creationflags=subprocess.CREATE_NO_WINDOW)
             try:
                 for _ in range(200):
                     if (root/'DevToolsActivePort').exists(): break
