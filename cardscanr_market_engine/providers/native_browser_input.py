@@ -42,3 +42,42 @@ def click_once(session, point, *, confirm_before_press, trace=None):
     if trace is not None:
         trace.bump("releaseAcknowledged")
     time.sleep(0.03)
+
+# Chromium may acknowledge input while its occluded renderer is not drawing.
+# A bounded double-frame check is read-only and does not alter visibility,
+# scheduling, focus, browser configuration, or the page's marketplace state.
+_RENDER_READY_JS = r"""new Promise(resolve => {
+    let settled = false, first = 0, second = 0;
+    const finish = ready => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cancelAnimationFrame(first);
+        cancelAnimationFrame(second);
+        resolve(ready && document.visibilityState === 'visible');
+    };
+    const timer = setTimeout(() => finish(false), 1200);
+    if (document.visibilityState !== 'visible') return finish(false);
+    first = requestAnimationFrame(() => {
+        second = requestAnimationFrame(() => finish(true));
+    });
+})"""
+
+
+def renderer_ready(session) -> bool:
+    """False for hidden, suspended, unresponsive or unverifiable renderers."""
+    try:
+        return session.evaluate(_RENDER_READY_JS, await_promise=True, timeout=3) is True
+    except (TimeoutError, WebSocketTimeoutException, WebSocketConnectionClosedException, RuntimeError):
+        return False
+
+
+def require_renderer_ready(session) -> None:
+    try:
+        ready = renderer_ready(session)
+    except OSError:
+        # A socket failure after a claim must enter the same local fault hold.
+        # Preclaim callers still distinguish a transport failure from occlusion.
+        ready = False
+    if not ready:
+        raise RuntimeError("NATIVE_PRICING_RENDERER_NOT_READY") from None

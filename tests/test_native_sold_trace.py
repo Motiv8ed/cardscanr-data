@@ -54,7 +54,7 @@ def test_real_cdp_passive_click_and_document_trace(mode, monkeypatch):
     try:
         with tempfile.TemporaryDirectory(prefix='cardscanr-sold-trace-') as directory:
             root=Path(directory)
-            proc=subprocess.Popen([str(chrome),'--remote-debugging-port=0',f'--user-data-dir={root}','--no-first-run','--disable-background-networking','--disable-sync','--disable-component-update','--no-startup-window'], creationflags=subprocess.CREATE_NO_WINDOW)
+            proc=subprocess.Popen([str(chrome),'--remote-debugging-port=0',f'--user-data-dir={root}','--no-first-run','--disable-background-networking','--disable-sync','--disable-component-update','--disable-backgrounding-occluded-windows','--no-startup-window'], creationflags=subprocess.CREATE_NO_WINDOW)
             try:
                 for _ in range(200):
                     if (root/'DevToolsActivePort').exists(): break
@@ -131,3 +131,95 @@ def test_supervisor_diagnosis(changes, expected):
     from cardscanr_market_engine.providers.native_sold_trace import recovery_diagnosis
     trace = dict(traceReady=True, traceIncomplete=False, pressAcknowledged=1, releaseAcknowledged=1, anyPointerDown=0, anyPointerUp=0, anyTrustedClick=0, documentRequests=0, polls=68)
     assert recovery_diagnosis({**trace, **changes}) == expected
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows Chrome")
+def test_covered_window_renderer_and_guarded_sold_activation(monkeypatch):
+    """Independent local fixture: the exact dedicated rendering option keeps
+    a covered tab responsive; one guarded click must request the rendered link.
+    Do not use the production profile, fixed production port or marketplace.
+    """
+    from cardscanr_market_engine.native_windows_pricing_browser import _executable
+    from cardscanr_market_engine.providers.native_browser_input import renderer_ready
+    from cardscanr_market_engine.providers import desktop_win32_ebay_nav as nav
+    requests = []
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_): pass
+        def do_GET(self):
+            from urllib.parse import urlsplit, parse_qs
+            url = urlsplit(self.path)
+            sold = parse_qs(url.query).get("LH_Sold") == ["1"]
+            if url.path == "/sch/":
+                requests.append(sold)
+            body = (b"<h1>Local sold results</h1>" if sold else
+                    b"<div style='height:2450px'></div><a aria-label='Sold items' href='/sch/?_nkw=fixture&amp;LH_Sold=1' style='display:inline-block;margin-left:210px'><span class='checkbox'><input type='checkbox' style='display:none'><span class='checkbox__icon' style='display:inline-block;width:18px;height:18px;background:#aaa'></span></span> Sold items</a><div style='height:1800px'></div>")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}/sch/?_nkw=fixture"
+    proc = browser = page = trace = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="cardscanr-covered-sold-") as directory:
+            root = Path(directory)
+            try:
+                proc = subprocess.Popen([str(_executable()), "--remote-debugging-port=0",
+                    "--remote-debugging-address=127.0.0.1", f"--user-data-dir={root}",
+                    "--no-first-run", "--disable-background-networking", "--no-startup-window",
+                    "--disable-backgrounding-occluded-windows"], creationflags=subprocess.CREATE_NO_WINDOW)
+                for _ in range(150):
+                    if (root/"DevToolsActivePort").exists(): break
+                    time.sleep(.1)
+                port, path = (root/"DevToolsActivePort").read_text().splitlines()[:2]
+                browser = DirectCdpSession(f"ws://127.0.0.1:{port}{path}", suppress_origin=True, timeout=10)
+                target = browser.call("Target.createTarget", {"url":url,"newWindow":True,
+                    "background":True,"width":1050,"height":760}, timeout=15)["targetId"]
+                socket = f"ws://127.0.0.1:{port}/devtools/page/{target}"
+                page = DirectCdpSession(socket,suppress_origin=True,timeout=10)
+                for _ in range(60):
+                    if page.evaluate("!!document.querySelector('a')",timeout=4): break
+                    time.sleep(.2)
+                assert page.evaluate("location.href",timeout=4)==url
+                wid=browser.call("Browser.getWindowForTarget",{"targetId":target})["windowId"]
+                browser.call("Browser.setWindowBounds",{"windowId":wid,
+                    "bounds":{"left":40,"top":40,"width":1050,"height":760}})
+                cover=browser.call("Target.createTarget",{"url":"about:blank","newWindow":True,
+                    "background":False},timeout=10)["targetId"]
+                cwid=browser.call("Browser.getWindowForTarget",{"targetId":cover})["windowId"]
+                browser.call("Browser.setWindowBounds",{"windowId":cwid,
+                    "bounds":{"left":0,"top":0,"width":1250,"height":900}})
+                browser.call("Target.activateTarget",{"targetId":cover})
+                time.sleep(1.5)
+                assert renderer_ready(page)
+                trace=NativeSoldTrace(DirectCdpSession(socket,suppress_origin=True),url)
+                trace.arm()
+                monkeypatch.setattr(nav,"_page_socket",lambda requested:
+                    (target,socket) if requested==target else pytest.fail("unexpected fixture target"))
+                monkeypatch.setattr(nav,"_require_gate",lambda market:
+                    None if market=="AU" else pytest.fail("unexpected market"))
+                nav._activate_control(target,{"url":url},"sold",trace=trace)
+                for _ in range(40):
+                    trace.drain()
+                    if page.evaluate("!!document.querySelector('h1')",timeout=4): break
+                    time.sleep(.2)
+                assert page.evaluate("document.querySelector('h1')?.textContent",timeout=4)=="Local sold results"
+                data=trace.finish(); trace=None
+                assert data["pressAcknowledged"]==1 and data["releaseAcknowledged"]==1
+                assert data["anyTrustedClick"]==1 and data["trustedClick"]==1
+                assert data["documentRequests"]==1
+                assert requests==[False,True]
+            finally:
+                if trace: trace.finish()
+                if page: page.close()
+                if browser:
+                    try: browser.call("Browser.close",timeout=3)
+                    except Exception: pass
+                    browser.close()
+                if proc:
+                    try: proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired: proc.terminate();proc.wait(timeout=5)
+    finally:
+        server.shutdown();server.server_close()

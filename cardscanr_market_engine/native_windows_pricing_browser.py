@@ -60,6 +60,9 @@ def _launch_args() -> list[str]:
         "--remote-debugging-address=127.0.0.1", f"--user-data-dir={profile}",
         "--profile-directory=Default", "--no-first-run", "--no-default-browser-check",
         "--disable-background-networking",
+        # Keep the dedicated, headed renderer active behind other Windows apps.
+        # This is a local resource policy, not a marketplace access permission.
+        "--disable-backgrounding-occluded-windows",
         "--no-startup-window",
     ]
 

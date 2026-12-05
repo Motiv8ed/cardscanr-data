@@ -14,6 +14,7 @@ LOCAL_CODES = frozenset({"SEARCH_ATTEMPT_MISSING_OR_ALREADY_CONSUMED", "WINDOWS_
     "SOLD_POINT_RECHECK_FAILED", "SOLD_CONTROL_CHANGED", "SOLD_CONTROL_OR_BROWSER_OWNER_UNVERIFIED",
     "NATIVE_PRICING_WINDOW_UNVERIFIED", "NATIVE_PRICING_TAB_STATE_UNKNOWN", "NATIVE_PRICING_BROWSER_NOT_READY",
     "NATIVE_PRICING_BROWSER_OWNER_CHANGED", "WINDOWS_PRICING_PAGE_NOT_CONFIRMED",
+    "NATIVE_PRICING_RENDERER_NOT_READY",
     "PRECLAIM_NATIVE_BROWSER_UNRESPONSIVE", "PRECLAIM_MARKETPLACE_PAGE_UNVERIFIED"} |
     {f"SOLD_INPUT_{stage}_{kind}" for stage in ("MOVE", "PRESS", "RELEASE", "RECHECK") for kind in ("TIMEOUT", "DISCONNECTED", "ERROR")})
 
@@ -59,14 +60,14 @@ def persist_hold(path: Path, code: str) -> None:
 def preclaim_readiness() -> str | None:
     """Read existing dedicated browser only. No launch, input, focus or navigation."""
     from .native_windows_pricing_browser import listener_owner, require_active_console_session, browser_lock
-    from .providers.desktop_win32_ebay_nav import _window, _read, _check_page, _require_known_tab_state
+    from .providers.desktop_win32_ebay_nav import _window, _read, _check_page, _require_known_tab_state, renderer_ready_for_target
     try:
         with browser_lock():
             require_active_console_session()
             pid=listener_owner()
             if pid is None:return "NATIVE_PRICING_BROWSER_NOT_READY"
             _window(pid)
-            _,page=_read()
+            target,page=_read()
             _require_known_tab_state(page)
             if listener_owner()!=pid:return "NATIVE_PRICING_BROWSER_OWNER_CHANGED"
             try:
@@ -74,6 +75,9 @@ def preclaim_readiness() -> str | None:
             except Exception:
                 # Do not reload, navigate away from or reinterpret an access restriction.
                 return "PRECLAIM_MARKETPLACE_PAGE_UNVERIFIED"
+            if not renderer_ready_for_target(target):
+                return "NATIVE_PRICING_RENDERER_NOT_READY"
+            if listener_owner()!=pid:return "NATIVE_PRICING_BROWSER_OWNER_CHANGED"
     except Exception:
         return "PRECLAIM_NATIVE_BROWSER_UNRESPONSIVE"
     return None

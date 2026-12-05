@@ -203,6 +203,17 @@ def _read(target_id: str | None = None) -> tuple[str, dict]:
     return target, state
 
 
+def renderer_ready_for_target(target: str) -> bool:
+    """Check current tab frames without input, navigation or window changes."""
+    from .native_browser_input import renderer_ready
+    _, socket = _page_socket(target)
+    session = DirectCdpSession(socket, timeout=4, suppress_origin=True)
+    try:
+        return renderer_ready(session)
+    finally:
+        session.close()
+
+
 def _open_home(target: str) -> None:
     _, socket = _page_socket(target)
     session = DirectCdpSession(socket, timeout=6, suppress_origin=True)
@@ -227,6 +238,10 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
     session = DirectCdpSession(socket, timeout=4, suppress_origin=True)
     try:
         verify_recovery_browser(target)
+        from .native_browser_input import require_renderer_ready
+        # Refuse before an activation if the actual renderer is suspended.
+        if control == 'submit':
+            require_renderer_ready(session)
         activation_js = "(args) => {" + _CONTROLS + r"""
                 if (location.href !== args.url) return false;
                 if (!['visible', 'hidden'].includes(document.visibilityState)) return 'unknown_visibility';
@@ -318,6 +333,8 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
                     raise RuntimeError("CHALLENGE_REQUIRED")
                 if confirmed != activated:
                     raise RuntimeError("SOLD_POINT_RECHECK_FAILED")
+            # Check fresh frames after scrolling, then revalidate the exact hit.
+            require_renderer_ready(session)
             confirm_before_press()
             click_once(session, activated, confirm_before_press=confirm_before_press, trace=trace)
             return
