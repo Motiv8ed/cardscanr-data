@@ -169,12 +169,13 @@ function Ensure-Worker {
     Write-LiveEbayWorkerConfigSummary -ProfilePath $profilePath -Headless $false -PollSeconds 5 -MaxJobs 1
 
     # No new worker claims jobs until its selected local browser is ready.
-    # Do not repair/restart Chrome or touch an already-running worker here.
+    # Only restore a missing dedicated native browser at a preclaim boundary.
+    # Existing sessions, restrictions, persistent holds and gaming remain untouched.
     $preflight = Join-Path $repoRoot "tools\ebay_runtime_preflight.py"
     $ready = $false
     if (Test-Path -LiteralPath $preflight -PathType Leaf) {
         try {
-            $raw = & $pythonPath $preflight 2>$null | Out-String
+            $raw = & $pythonPath $preflight --restore-missing-native 2>$null | Out-String
             $probeExit = $LASTEXITCODE
             if ($probeExit -eq 0) {
                 $receipt = $raw | ConvertFrom-Json
