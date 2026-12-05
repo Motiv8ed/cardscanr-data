@@ -1,4 +1,5 @@
 """Offline local retry contracts; no marketplace/browser action is executed."""
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -14,7 +15,10 @@ def setup(monkeypatch, tmp_path):
     hold = Mock(return_value=None)
     read = Mock(return_value=retry.MISSING)
     launch = Mock()
-    sleep = Mock()
+    clock = [datetime(2026, 12, 6, tzinfo=timezone.utc)]
+    def advance(seconds):
+        clock[0] += timedelta(seconds=seconds)
+    sleep = Mock(side_effect=advance)
     monkeypatch.setattr(retry, "evaluate_ebay_browser_work_gate", gate)
     monkeypatch.setattr(retry, "GamingResourcePauseController", lambda: SimpleNamespace(should_block_new_jobs=paused))
     monkeypatch.setattr(retry, "read_hold", hold)
@@ -22,7 +26,7 @@ def setup(monkeypatch, tmp_path):
     monkeypatch.setattr(retry, "ensure_browser", launch)
     return SimpleNamespace(gate=gate, paused=paused, hold=hold, read=read, launch=launch,
                            sleep=sleep, path=tmp_path/"hold.json",
-                           run=lambda: retry.restore_missing_browser(tmp_path/"hold.json", sleep=sleep))
+                           clock=clock, run=lambda: retry.restore_missing_browser(tmp_path/"hold.json", sleep=sleep, now=lambda: clock[0]))
 
 
 def test_missing_browser_recovers_once(setup):
@@ -99,13 +103,61 @@ def test_wrong_listener_no_second_launch(setup):
 
 def test_gate_changes_during_local_retry(setup):
     setup.launch.side_effect = TimeoutError()
-    setup.gate.side_effect = [setup.gate.return_value, SimpleNamespace(allowed=False, availability_state="COOLDOWN", probe_in_flight=False)]
+    setup.gate.side_effect = [setup.gate.return_value, setup.gate.return_value, SimpleNamespace(allowed=False, availability_state="COOLDOWN", probe_in_flight=False)]
     assert setup.run().status == "deferred"
     setup.launch.assert_called_once_with()
 
 
 def test_gate_changes_after_start(setup):
     setup.read.side_effect = [retry.MISSING, None]
-    setup.gate.side_effect = [setup.gate.return_value, SimpleNamespace(allowed=False, availability_state="CHALLENGE_REQUIRED", probe_in_flight=False)]
+    setup.gate.side_effect = [setup.gate.return_value, setup.gate.return_value, SimpleNamespace(allowed=False, availability_state="CHALLENGE_REQUIRED", probe_in_flight=False)]
     assert setup.run().status == "deferred"
     setup.launch.assert_called_once_with()
+
+
+def test_attempts_survive_restarts_until_verified_ready(setup):
+    from cardscanr_market_engine.native_local_retry_ledger import LocalRetryLedger, ledger_path
+    setup.launch.side_effect = RuntimeError(retry.STARTUP_TIMEOUT)
+    assert setup.run().attempts == 3
+    assert LocalRetryLedger.load(ledger_path(setup.path)).attempts == 3
+    setup.clock[0] += timedelta(days=1)
+    assert setup.run() == retry.StartupRetryResult("held", retry.MISSING, 0)
+    assert setup.launch.call_count == 3
+    setup.read.return_value = None
+    assert setup.run().status == "ready"
+    assert LocalRetryLedger.load(ledger_path(setup.path)).attempts == 0
+
+
+def test_crash_reservation_preserves_delay_and_count(setup):
+    from cardscanr_market_engine.native_local_retry_ledger import LocalRetryLedger, ledger_path
+    path = ledger_path(setup.path)
+    assert LocalRetryLedger.load(path).reserve(setup.clock[0]) == "reserved"
+    assert setup.run().reason == "LOCAL_RETRY_BACKOFF"
+    setup.launch.assert_not_called()
+    setup.clock[0] += timedelta(seconds=60)
+    setup.launch.side_effect = RuntimeError(retry.STARTUP_TIMEOUT)
+    # This invocation can consume only the two remaining reservations.
+    result = setup.run()
+    assert result.attempts <= 2
+    assert LocalRetryLedger.load(path).attempts <= 3
+
+
+def test_corrupt_ledger_never_launches(setup):
+    from cardscanr_market_engine.native_local_retry_ledger import ledger_path
+    ledger_path(setup.path).write_text("{")
+    assert setup.run().status == "held"
+    setup.launch.assert_not_called()
+
+
+def test_concurrent_retry_episode_defers_without_launch(setup):
+    from filelock import FileLock
+    from cardscanr_market_engine.native_local_retry_ledger import ledger_path
+    with FileLock(str(ledger_path(setup.path)) + ".episode.lock"):
+        assert setup.run().reason == "LOCAL_RETRY_EPISODE_BUSY"
+    setup.launch.assert_not_called()
+
+
+def test_gate_change_before_reservation_never_launches(setup):
+    setup.gate.side_effect = [setup.gate.return_value, SimpleNamespace(allowed=False, availability_state="CHALLENGE_REQUIRED", probe_in_flight=False)]
+    assert setup.run().reason == "MARKETPLACE_GATE_CLOSED"
+    setup.launch.assert_not_called()

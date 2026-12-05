@@ -10,16 +10,17 @@ from pathlib import Path
 import time
 from urllib.error import URLError
 
+from filelock import FileLock, Timeout
+
 from .ebay_browser_work_gate import evaluate_ebay_browser_work_gate
 from .gaming_resource_pause import GamingResourcePauseController
 from .native_local_fault_hold import preclaim_readiness, read_hold
 from .native_windows_pricing_browser import ensure_browser
+from .native_local_retry_ledger import LocalRetryLedger, ledger_path, utc_now, RETRY_DELAYS
 
 MISSING = "NATIVE_PRICING_BROWSER_NOT_READY"
 TRANSPORT_WAIT = "PRECLAIM_NATIVE_BROWSER_TRANSPORT_WAIT"
-# Only these exact startup failures have a known local, pre-navigation origin.
 STARTUP_TIMEOUT = "Native Chrome listener did not start"
-RETRY_DELAYS = (2, 5)
 
 
 @dataclass(frozen=True)
@@ -29,59 +30,92 @@ class StartupRetryResult:
     attempts: int
 
 
-def restore_missing_browser(hold_path: Path, *, sleep=time.sleep) -> StartupRetryResult:
-    """Try at most three local startups, with readiness checked each time.
+def _blocked_reason(hold_path):
+    if read_hold(hold_path) is not None:
+        return "PERSISTENT_LOCAL_HOLD"
+    gate = evaluate_ebay_browser_work_gate(market="AU")
+    if not gate.allowed or gate.availability_state != "HEALTHY" or gate.probe_in_flight:
+        return "MARKETPLACE_GATE_CLOSED"
+    if GamingResourcePauseController().should_block_new_jobs():
+        return "GAMING_RESOURCE_PAUSE"
+    return None
 
-    This is called at startup or a preclaim boundary, not after input delivery.
-    A refusal or unknown ownership failure never authorizes a restart.
+
+def _blocked_result(reason, attempts):
+    return StartupRetryResult("held" if reason == "PERSISTENT_LOCAL_HOLD" else "deferred", reason, attempts)
+
+
+def restore_missing_browser(hold_path: Path, *, sleep=time.sleep, now=utc_now) -> StartupRetryResult:
+    """At most three durable startup reservations per unresolved local episode.
+
+    The episode lock serializes scheduler and worker callers. An interrupted
+    launch remains counted; only verified local readiness resets the counter.
     """
+    path = ledger_path(hold_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(str(path) + ".episode.lock", timeout=0.1)
+    try:
+        with lock:
+            ledger = LocalRetryLedger.load(path)
+            return _restore(hold_path, ledger, sleep=sleep, now=now)
+    except Timeout:
+        return StartupRetryResult("deferred", "LOCAL_RETRY_EPISODE_BUSY", 0)
+    except Exception:
+        return StartupRetryResult("held", "PRECLAIM_NATIVE_BROWSER_UNRESPONSIVE", 0)
+
+
+def _restore(hold_path, ledger, *, sleep, now):
     attempts = 0
     last_reason = MISSING
     for delay in (0, *RETRY_DELAYS):
         if delay:
             sleep(delay)
-        # Never replace a hold or mistake an expired cooldown for permission.
-        if read_hold(hold_path) is not None:
-            return StartupRetryResult("held", "PERSISTENT_LOCAL_HOLD", attempts)
-        gate = evaluate_ebay_browser_work_gate(market="AU")
-        if not gate.allowed or gate.availability_state != "HEALTHY" or gate.probe_in_flight:
-            return StartupRetryResult("deferred", "MARKETPLACE_GATE_CLOSED", attempts)
-        if GamingResourcePauseController().should_block_new_jobs():
-            return StartupRetryResult("deferred", "GAMING_RESOURCE_PAUSE", attempts)
+        blocked = _blocked_reason(hold_path)
+        if blocked:
+            return _blocked_result(blocked, attempts)
         reason = preclaim_readiness()
         if reason is None:
+            blocked = _blocked_reason(hold_path)
+            if blocked:
+                return _blocked_result(blocked, attempts)
+            ledger.ready()
             return StartupRetryResult("ready", None, attempts)
         last_reason = reason
         if reason == TRANSPORT_WAIT:
-            # Only re-read the same local runtime; no restart or input.
             continue
         if reason != MISSING:
             return StartupRetryResult("held", reason, attempts)
+        # Recheck the current gate before recording a startup reservation.
+        blocked = _blocked_reason(hold_path)
+        if blocked:
+            return _blocked_result(blocked, attempts)
+        admission = ledger.reserve(now())
+        if admission == "wait":
+            return StartupRetryResult("deferred", "LOCAL_RETRY_BACKOFF", attempts)
+        if admission == "exhausted":
+            return StartupRetryResult("held", MISSING, attempts)
         attempts += 1
         try:
-            # The existing helper owns the browser lock and starts only its
-            # dedicated verified profile and blank page. No external URL.
             ensure_browser()
         except (TimeoutError, URLError):
+            ledger.failed(now())
             continue
         except RuntimeError as exc:
             if str(exc) == STARTUP_TIMEOUT:
+                ledger.failed(now())
                 continue
             return StartupRetryResult("held", "PRECLAIM_NATIVE_BROWSER_UNRESPONSIVE", attempts)
         except Exception:
             return StartupRetryResult("held", "PRECLAIM_NATIVE_BROWSER_UNRESPONSIVE", attempts)
-        # Re-read the real local state; a process PID alone does not prove it ready.
         reason = preclaim_readiness()
         if reason is None:
-            gate = evaluate_ebay_browser_work_gate(market="AU")
-            if read_hold(hold_path) is not None:
-                return StartupRetryResult("held", "PERSISTENT_LOCAL_HOLD", attempts)
-            if not gate.allowed or gate.availability_state != "HEALTHY" or gate.probe_in_flight:
-                return StartupRetryResult("deferred", "MARKETPLACE_GATE_CLOSED", attempts)
-            if GamingResourcePauseController().should_block_new_jobs():
-                return StartupRetryResult("deferred", "GAMING_RESOURCE_PAUSE", attempts)
+            blocked = _blocked_reason(hold_path)
+            if blocked:
+                return _blocked_result(blocked, attempts)
+            ledger.ready()
             return StartupRetryResult("ready", None, attempts)
         last_reason = reason
         if reason not in {MISSING, TRANSPORT_WAIT}:
             return StartupRetryResult("held", reason, attempts)
+        ledger.failed(now())
     return StartupRetryResult("held", "PRECLAIM_NATIVE_BROWSER_UNRESPONSIVE" if last_reason == TRANSPORT_WAIT else MISSING, attempts)

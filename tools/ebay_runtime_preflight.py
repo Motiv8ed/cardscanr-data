@@ -51,6 +51,14 @@ def main():
                 retry = restore_missing_browser(REPORTS_DIR / "runtime/native_pricing_local_fault_hold.json")
                 if retry.status == "ready":
                     receipt = readiness()
+                else:
+                    receipt = {"ready": False, "reason": retry.reason}
+                    # An unknown ownership failure or exhausted startup episode
+                    # must not be retried forever by repeated scheduled launches.
+                    from cardscanr_market_engine.native_local_fault_hold import LOCAL_CODES, persist_hold
+                    if (retry.status == "held" and retry.reason in LOCAL_CODES
+                            and retry.reason != "NATIVE_PRICING_RENDERER_NOT_READY"):
+                        persist_hold(REPORTS_DIR / "runtime/native_pricing_local_fault_hold.json", retry.reason)
                 receipt["startupRetry"] = {"status": retry.status, "reason": retry.reason,
                                            "attempts": retry.attempts}
         except Exception:
