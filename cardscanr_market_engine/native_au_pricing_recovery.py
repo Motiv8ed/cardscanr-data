@@ -778,13 +778,13 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
                     write("PROBE_GATE_CHANGED")
                     raise RuntimeError("RECOVERY_GATE_CHANGED") from None
                 outcome = classify_exception_outcome(exc, diagnostics=exc.diagnostics)
-                if outcome in {"CHALLENGE_REQUIRED", "EBAY_CHALLENGE_REQUIRED", "EBAY_AUTH_REQUIRED"}:
+                if outcome in {"CHALLENGE_REQUIRED", "EBAY_CHALLENGE_REQUIRED", "EBAY_AUTH_REQUIRED", "EBAY_ACCESS_DENIED_403"}:
                     hold = maybe_record_failure_cooldown(market="AU", message=str(exc), diagnostics=exc.diagnostics,
                                                          source_attempt_id=attempt_id)
                     record_challenge(market="AU", probe_started_at=started,
                                      incident_id=hold.incident_id if hold is not None else None)
                     status = "PROBE_CHALLENGE"
-                elif outcome in {"TEMPORARY_EBAY_SERVER_FAILURE", "EBAY_RATE_LIMITED", "EBAY_ACCESS_DENIED_403"}:
+                elif outcome in {"TEMPORARY_EBAY_SERVER_FAILURE", "EBAY_RATE_LIMITED"}:
                     maybe_record_failure_cooldown(market="AU", message=str(exc), diagnostics=exc.diagnostics,
                                                          source_attempt_id=attempt_id)
                     record_sorry(market="AU", from_probe=True, probe_started_at=started)
