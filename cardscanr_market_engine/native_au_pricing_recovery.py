@@ -523,7 +523,7 @@ def fresh_sold_page_evidence(expected: dict, expires: datetime) -> dict:
 
 def _reviewed_transient_error_page(expected: dict, expires: datetime) -> bool:
     """Read only: distinguish a specific SORRY error from access restrictions."""
-    from .providers.desktop_win32_ebay_nav import _read, _require_known_tab_state, _origin
+    from .providers.desktop_win32_ebay_nav import _read, _require_known_tab_state, _origin, document_http_status
     from .providers.ebay_browser_provider import classify_browser_page_state
     from .marketplace_gate_url import is_marketplace_gate_page
 
@@ -541,7 +541,12 @@ def _reviewed_transient_error_page(expected: dict, expires: datetime) -> bool:
             or classification["outcome"] in {"authentication_required", "challenge_detected",
                                               "access_blocked", "ambiguous_security_state"}):
         raise RuntimeError("TRANSIENT_BACK_UNSAFE_PAGE")
+    http = document_http_status(page)
+    if http in {401, 403, 429} or (http is not None and 400 <= http < 500):
+        raise RuntimeError("TRANSIENT_BACK_UNSAFE_HTTP_STATUS")
     if classification["outcome"] == "provider_unavailable":
+        if http is None or not 500 <= http <= 599:
+            raise RuntimeError("TRANSIENT_BACK_SERVER_STATUS_UNVERIFIED")
         if classification.get("reason") != "ebay_sorry_error_page":
             raise RuntimeError("TRANSIENT_BACK_NOT_SORRY_PAGE")
         return True
