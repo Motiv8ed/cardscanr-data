@@ -62,10 +62,12 @@ _CONTROLS = r"""
 """
 _CHALLENGE_UI = "(" + CHALLENGE_UI_JS + ")()"
 _STATE = "(() => {" + _CONTROLS + r"""
-    const responseStatus = performance.getEntriesByType('navigation')[0]?.responseStatus;
+    const navigationEntry = performance.getEntriesByType('navigation')[0];
+    const responseStatus = navigationEntry?.responseStatus;
     return {url: location.href, title: document.title, body: document.body?.innerText.slice(0, 60000) || '',
         documentHttpStatus: Number.isInteger(responseStatus) && responseStatus >= 100 && responseStatus <= 599
             ? responseStatus : null,
+        documentNavigationType: navigationEntry?.type || null,
         field: !!field, query: field?.value, form: field?.form?.action, method: field?.form?.method,
         submit: !!controls.submit, knownSearchPromo: !!appPromoClose(),
         submitReachable: !!point(controls.submit), fieldReachable: !!point(field),
