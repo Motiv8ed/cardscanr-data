@@ -123,6 +123,8 @@ def classify_provider_failure(message: str | None, *, diagnostics: dict[str, Any
     # not an ordinary server outage, even when its body says SORRY.
     if (diag.get("documentHttpStatus") == 403
             or str(diag.get("failureClass") or "").upper() in
+            {"EBAY_ACCESS_DENIED_403", "EBAY_DOCUMENT_HTTP_ERROR"}
+            or str(diag.get("ownedDailyOutcome") or "").upper() in
             {"EBAY_ACCESS_DENIED_403", "EBAY_DOCUMENT_HTTP_ERROR"}):
         return "CHALLENGE_REQUIRED"
     if diag.get("documentHttpStatus") == 429:
