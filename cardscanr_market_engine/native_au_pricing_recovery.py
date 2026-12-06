@@ -689,6 +689,10 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
     if back_requested and (not expired_transient or retry_of is not None
                            or replacement_for is not None or fresh_sold is not None):
         raise RuntimeError("TRANSIENT_BACK_REQUIRES_EXACT_EXPIRED_OUTAGE")
+    if back_requested:
+        recorded_http = (incident.get("evidence") or {}).get("documentHttpStatus")
+        if type(recorded_http) is not int or not 500 <= recorded_http <= 599:
+            raise RuntimeError("TRANSIENT_BACK_INCIDENT_HTTP_STATUS_UNVERIFIED")
     needs_back = back_requested and _reviewed_transient_error_page(browser, expires)
     if not needs_back:
         _assert_reviewed_browser(browser, expires)
