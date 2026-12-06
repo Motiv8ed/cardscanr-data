@@ -119,6 +119,14 @@ def classify_provider_failure(message: str | None, *, diagnostics: dict[str, Any
     if "unaccounted_search_url_navigation" in blob or "provider_invariant" in blob:
         # Programming invariant — not marketplace unavailability; do not cooldown.
         return "ERROR"
+    # A document-level access denial is a persistent marketplace protection,
+    # not an ordinary server outage, even when its body says SORRY.
+    if (diag.get("documentHttpStatus") == 403
+            or str(diag.get("failureClass") or "").upper() in
+            {"EBAY_ACCESS_DENIED_403", "EBAY_DOCUMENT_HTTP_ERROR"}):
+        return "CHALLENGE_REQUIRED"
+    if diag.get("documentHttpStatus") == 429:
+        return "TRANSIENT_EBAY"
     if any(marker in blob for marker in NO_COMP_MARKERS):
         return "NO_COMPS"
     if any(
