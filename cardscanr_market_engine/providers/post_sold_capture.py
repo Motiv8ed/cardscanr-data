@@ -62,15 +62,19 @@ def write_utf8_bytes_atomic(
     text: str,
     *,
     reject_existing: bool = False,
+    durable: bool = True,
 ) -> dict[str, Any]:
     """Write exact UTF-8 bytes atomically (tmp → fsync → replace).
 
-    Returns sha256 hex of the durable artifact bytes. Never uses platform
+    Returns sha256 hex of the artifact bytes. Durability defaults to true;
+    only disposable diagnostic mirrors may explicitly disable the fsync. Never uses platform
     default text encoding. On failure removes only this writer's temp file.
 
     When reject_existing=True (authoritative captures), refuse to overwrite a
     different existing file; same-bytes reuse is idempotent.
     """
+    if reject_existing and not durable:
+        raise ValueError("authoritative_capture_requires_durable_write")
     dest = Path(path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     data = text.encode("utf-8")
@@ -95,7 +99,8 @@ def write_utf8_bytes_atomic(
         with open(tmp, "wb") as handle:
             handle.write(data)
             handle.flush()
-            os.fsync(handle.fileno())
+            if durable:
+                os.fsync(handle.fileno())
         os.replace(tmp, dest)
     except Exception:
         try:
@@ -211,6 +216,29 @@ class SoldPageCaptureResult:
         }
 
 
+def _link_verified_capture_or_write(
+    dest: Path, text: str, *, source: Path | None, source_sha256: str | None
+) -> dict[str, Any]:
+    """Reuse exact current-job durable bytes; fall back to independent durable write.
+
+    The new path is a separate directory entry. Existing evidence is never
+    modified or deleted. Non-NTFS filesystems and link denial use the old path.
+    """
+    data = text.encode("utf-8")
+    digest = hashlib.sha256(data).hexdigest()
+    if source is not None and source_sha256 == digest:
+        try:
+            if (not source.is_symlink() and source.is_file()
+                    and source.stat().st_size == len(data)
+                    and source.read_bytes() == data):
+                os.link(source, dest)
+                return {"path": str(dest), "sha256": digest, "byteLength": len(data),
+                        "charLength": len(text), "encoding": "utf-8", "linkedVerifiedCapture": True}
+        except OSError:
+            pass
+    return write_utf8_bytes_atomic(dest, text, reject_existing=True)
+
+
 def persist_sold_capture_artifact(
     *,
     html: str,
@@ -223,6 +251,10 @@ def persist_sold_capture_artifact(
     capture_method: str | None = None,
     market: str | None = None,
     extra_meta: dict[str, Any] | None = None,
+    authoritative_html_path: Path | None = None,
+    authoritative_html_sha256: str | None = None,
+    authoritative_body_path: Path | None = None,
+    authoritative_body_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Write diagnostic HTML + metadata immediately after successful capture.
 
@@ -232,12 +264,13 @@ def persist_sold_capture_artifact(
     html_text = str(html or "")
     if not html_text.strip():
         return {"ok": False, "reason": "empty_html"}
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"_{time.time_ns()}"
     out_dir = _ARTIFACT_ROOT
     out_dir.mkdir(parents=True, exist_ok=True)
     html_path = out_dir / f"ebay_sold_capture_{ts}.html"
     meta_path = out_dir / f"ebay_sold_capture_{ts}.json"
-    html_info = write_utf8_bytes_atomic(html_path, html_text)
+    html_info = _link_verified_capture_or_write(html_path, html_text, source=authoritative_html_path,
+                                                   source_sha256=authoritative_html_sha256)
     sha = str(html_info["sha256"])
     itm_count = canonical_itm_href_count
     if itm_count is None:
@@ -260,10 +293,12 @@ def persist_sold_capture_artifact(
         "encoding": "utf-8",
         "diagnosticOnly": True,
         "notAPricingDataSource": True,
+        "linkedVerifiedCapture": bool(html_info.get("linkedVerifiedCapture")),
     }
     if body_text is not None and str(body_text):
         body_path = out_dir / f"ebay_sold_capture_{ts}_body.txt"
-        body_info = write_utf8_bytes_atomic(body_path, str(body_text))
+        body_info = _link_verified_capture_or_write(body_path, str(body_text), source=authoritative_body_path,
+                                                       source_sha256=authoritative_body_sha256)
         meta["bodyPath"] = str(body_path)
         meta["bodySha256"] = body_info["sha256"]
     if extra_meta:
@@ -271,7 +306,7 @@ def persist_sold_capture_artifact(
             if key in {"cookies", "authorization", "localStorage", "headers"}:
                 continue
             meta[key] = value
-    write_utf8_bytes_atomic(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
+    write_utf8_bytes_atomic(meta_path, json.dumps(meta, ensure_ascii=False, indent=2), reject_existing=True)
     # Verify
     exists = html_path.is_file() and html_path.stat().st_size > 0
     recomputed = hashlib.sha256(html_path.read_bytes()).hexdigest() if exists else ""
@@ -286,6 +321,7 @@ def persist_sold_capture_artifact(
         "fileExists": exists,
         "canonicalItmHrefCount": int(itm_count or 0),
         "hasCanonicalListingStructure": has_itm,
+        "linkedVerifiedCapture": bool(html_info.get("linkedVerifiedCapture")),
         "encoding": "utf-8",
     }
 
