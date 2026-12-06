@@ -369,7 +369,10 @@ def run_worker_loop(
     last_transient = None
     healthy_times: list[str] = []
     per_card_submissions_since_sweep = 0
-    from cardscanr_market_engine.native_local_fault_hold import local_fault_code, read_hold, persist_hold, preclaim_readiness
+    from cardscanr_market_engine.native_local_fault_hold import (
+        local_fault_code, read_hold, persist_hold, preclaim_readiness, PreclaimReadinessRetry,
+    )
+    preclaim_retry = PreclaimReadinessRetry()
     local_hold_path = config.latest_report_path.parent / "runtime" / "native_pricing_local_fault_hold.json"
 
     while True:
@@ -599,6 +602,18 @@ def run_worker_loop(
                         if last_cycle:
                             return 0
                         sleep_func(max(poll_seconds, 15))
+                        continue
+                    retry_delay = preclaim_retry.next_delay(local_hold)
+                    if retry_delay is not None:
+                        # Return to the top of the loop: budgets, marketplace gate
+                        # and persistent holds are checked afresh before any input.
+                        logger(f"[market-engine] cycle={cycle} status=LOCAL_READINESS_RETRY reason={local_hold} retryAfter={retry_delay}s no provider")
+                        _emit_gated_heartbeat(runner, config, cycle=cycle, started_at=started_at,
+                            state="local_readiness_retry", reason=local_hold,
+                            mode=_heartbeat_gate_mode(continuous=continuous, operation_mode=operation_mode), logger=logger)
+                        if last_cycle:
+                            return 0
+                        sleep_func(max(poll_seconds, retry_delay))
                         continue
                     if local_hold:
                         persist_hold(local_hold_path, local_hold)
