@@ -62,7 +62,12 @@ _CONTROLS = r"""
 """
 _CHALLENGE_UI = "(" + CHALLENGE_UI_JS + ")()"
 _STATE = "(() => {" + _CONTROLS + r"""
+    const navigationEntry = performance.getEntriesByType('navigation')[0];
+    const responseStatus = navigationEntry?.responseStatus;
     return {url: location.href, title: document.title, body: document.body?.innerText.slice(0, 60000) || '',
+        documentHttpStatus: Number.isInteger(responseStatus) && responseStatus >= 100 && responseStatus <= 599
+            ? responseStatus : null,
+        documentNavigationType: navigationEntry?.type || null,
         field: !!field, query: field?.value, form: field?.form?.action, method: field?.form?.method,
         submit: !!controls.submit, knownSearchPromo: !!appPromoClose(),
         submitReachable: !!point(controls.submit), fieldReachable: !!point(field),
@@ -365,20 +370,43 @@ def _require_gate(market: str) -> None:
         raise RuntimeError("MARKETPLACE_WORK_GATE_BLOCKED")
 
 
+def document_http_status(state: dict) -> int | None:
+    value = state.get("documentHttpStatus")
+    return value if type(value) is int and 100 <= value <= 599 else None
+
+
+class NativePageResponseError(RuntimeError):
+    """Carries only the status code, not account or page content."""
+    def __init__(self, code: str, status: int | None):
+        super().__init__(code)
+        self.status = status
+
+
 def _check_page(state: dict, *, allow_blank: bool = False) -> None:
     from .ebay_browser_provider import classify_browser_page_state
 
     url, title, body = state["url"], state["title"], state["body"]
+    http = document_http_status(state)
     classification = classify_browser_page_state(
         url=url, title=title, body_text=body, challenge_ui=state.get("challengeUi"),
-    )["outcome"]
-    if classification == "authentication_required":
-        raise RuntimeError("EBAY_AUTH_REQUIRED")
+    )
+    outcome = classification["outcome"]
+    if outcome == "authentication_required" or http == 401:
+        raise NativePageResponseError("EBAY_AUTH_REQUIRED", http)
+    if http == 403:
+        raise NativePageResponseError("EBAY_ACCESS_DENIED_403", http)
     if (is_marketplace_gate_page(url, title=title, body=body)
-            or classification in {"challenge_detected", "access_blocked", "ambiguous_security_state"}):
-        raise RuntimeError("CHALLENGE_REQUIRED")
-    if "error page" in title.lower() or "/error" in urlsplit(url).path.lower():
-        raise RuntimeError("TEMPORARY_EBAY_SERVER_FAILURE")
+            or classification.get("activeChallengeEvidence")
+            or outcome in {"challenge_detected", "access_blocked", "ambiguous_security_state"}):
+        raise NativePageResponseError("CHALLENGE_REQUIRED", http)
+    if http == 429:
+        raise NativePageResponseError("EBAY_RATE_LIMITED", http)
+    if http is not None and 500 <= http <= 599:
+        raise NativePageResponseError("TEMPORARY_EBAY_SERVER_FAILURE", http)
+    if http is not None and http >= 400:
+        raise NativePageResponseError("EBAY_DOCUMENT_HTTP_ERROR", http)
+    if outcome == "provider_unavailable" or "error page" in title.lower() or "/error" in urlsplit(url).path.lower():
+        raise NativePageResponseError("TEMPORARY_EBAY_SERVER_FAILURE", http)
     if not _origin(url) and not (allow_blank and url == "about:blank"):
         raise RuntimeError("UNEXPECTED_PRICING_ORIGIN")
 
@@ -550,6 +578,8 @@ def navigate_query_to_sold(
     except Exception as exc:
         error = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
         search["resultCode"] = error
+        if isinstance(exc, NativePageResponseError):
+            search["documentHttpStatus"] = exc.status
         return result(error)
     finally:
         if trace is not None:

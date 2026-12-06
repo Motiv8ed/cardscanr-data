@@ -245,6 +245,9 @@ def build_challenge_incident_evidence(
         "targetEvidence": target_evidence,
         "navigation": {**nav_obs, "directGateEvidence": nav_direct},
         "providerReportedChallenge": diag.get("challenge") is True,
+        "documentHttpStatus": (diag.get("documentHttpStatus")
+                               if type(diag.get("documentHttpStatus")) is int
+                               and 100 <= diag["documentHttpStatus"] <= 599 else None),
         "evidenceQuality": (
             "GATE_PAGE_OBSERVED" if direct
             else "CODE_ONLY_UNCORROBORATED" if code_only

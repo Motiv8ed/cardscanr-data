@@ -24,6 +24,7 @@ from .errors import (
     ProviderIdentityUnavailableError,
     ProviderMarketplaceMismatchError,
     ProviderParseError,
+    ProviderRateLimitedError,
     ProviderTemporaryError,
     ProviderUnsupportedMarketError,
     sanitize_provider_diagnostics,
@@ -3606,6 +3607,20 @@ class EbayBrowserSoldCompsProvider:
                     "lastGoodRetained": True,
                 },
             )
+        if str(nav.error or "") in {"EBAY_ACCESS_DENIED_403", "EBAY_RATE_LIMITED", "EBAY_DOCUMENT_HTTP_ERROR"}:
+            code = str(nav.error)
+            fail_diag = _desktop_nav_policy_diagnostics(
+                nav=nav, search_diag=search_diag, stage_timings=stage_timings,
+                nav_mode_label=nav_mode_label, search_result_code=search_result_code,
+            )
+            fail_diag.update(
+                ownedDailyOutcome=code, failureClass=code,
+                reason=code.lower(), documentHttpStatus=search_diag.get("documentHttpStatus"),
+                markFresh=False, lastGoodRetained=True,
+            )
+            error_type = (ProviderRateLimitedError if code == "EBAY_RATE_LIMITED"
+                          else ProviderBlockedError)
+            raise error_type(f"{code}: eBay document response stopped pricing", diagnostics=fail_diag)
         if nav.challenge:
             fail_diag = _desktop_nav_policy_diagnostics(
                 nav=nav,
@@ -3644,6 +3659,7 @@ class EbayBrowserSoldCompsProvider:
                 diagnostics=merge_live_navigation_into_diagnostics(
                     {
                         "reason": reason,
+                        "documentHttpStatus": search_diag.get("documentHttpStatus"),
                         "title": nav.title,
                         "url": nav.url,
                         "body": body_for_class,

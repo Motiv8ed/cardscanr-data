@@ -19,6 +19,30 @@ LOCAL_CODES = frozenset({"SEARCH_ATTEMPT_MISSING_OR_ALREADY_CONSUMED", "WINDOWS_
     {f"SOLD_INPUT_{stage}_{kind}" for stage in ("MOVE", "PRESS", "RELEASE", "RECHECK") for kind in ("TIMEOUT", "DISCONNECTED", "ERROR")})
 
 
+
+# These are observed before claiming a job or sending browser input. A bounded
+# read-only readiness recheck is safe; uncertain delivery and marketplace page
+# failures are deliberately excluded.
+PRECLAIM_READ_ONLY_RETRY_CODES = frozenset({
+    "NATIVE_PRICING_BROWSER_NOT_READY",
+    "PRECLAIM_NATIVE_BROWSER_UNRESPONSIVE",
+})
+
+class PreclaimReadinessRetry:
+    """Two bounded read-only rechecks; no navigation or hold removal."""
+    def __init__(self) -> None:
+        self._rechecks = 0
+
+    def next_delay(self, reason: str | None) -> int | None:
+        if reason is None:
+            self._rechecks = 0
+            return None
+        if reason not in PRECLAIM_READ_ONLY_RETRY_CODES or self._rechecks >= 2:
+            return None
+        self._rechecks += 1
+        return 15 * self._rechecks
+
+
 def local_fault_code(row: dict) -> str | None:
     if row.get("status") != "failed":
         return None

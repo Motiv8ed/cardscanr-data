@@ -521,6 +521,97 @@ def fresh_sold_page_evidence(expected: dict, expires: datetime) -> dict:
     return {"urlSha256": hashlib.sha256(page["url"].encode()).hexdigest(), "documentTimeOrigin": origin}
 
 
+def _reviewed_transient_error_page(expected: dict, expires: datetime) -> bool:
+    """Read only: distinguish a specific SORRY error from access restrictions."""
+    from .providers.desktop_win32_ebay_nav import _read, _require_known_tab_state, _origin, document_http_status
+    from .providers.ebay_browser_provider import classify_browser_page_state
+    from .marketplace_gate_url import is_marketplace_gate_page
+
+    _verify_browser(expected, expires)
+    target, page = _read(expected["targetId"])
+    _verify_browser(expected, expires, target)
+    _require_known_tab_state(page)
+    classification = classify_browser_page_state(
+        url=page["url"], title=page["title"], body_text=page["body"],
+        challenge_ui=page["challengeUi"],
+    )
+    if (not _origin(page["url"])
+            or is_marketplace_gate_page(page["url"], title=page["title"], body=page["body"])
+            or classification.get("activeChallengeEvidence")
+            or classification["outcome"] in {"authentication_required", "challenge_detected",
+                                              "access_blocked", "ambiguous_security_state"}):
+        raise RuntimeError("TRANSIENT_BACK_UNSAFE_PAGE")
+    http = document_http_status(page)
+    if http in {401, 403, 429} or (http is not None and 400 <= http < 500):
+        raise RuntimeError("TRANSIENT_BACK_UNSAFE_HTTP_STATUS")
+    if classification["outcome"] == "provider_unavailable":
+        if http is None or not 500 <= http <= 599:
+            raise RuntimeError("TRANSIENT_BACK_SERVER_STATUS_UNVERIFIED")
+        if classification.get("reason") != "ebay_sorry_error_page":
+            raise RuntimeError("TRANSIENT_BACK_NOT_SORRY_PAGE")
+        return True
+    return False
+
+
+def _back_once_from_reviewed_transient_error(expected: dict, expires: datetime) -> None:
+    """One browser history step, only inside the already claimed recovery probe.
+
+    Never refresh, retry a search, dismiss a restriction or change browser identity.
+    """
+    from .providers.desktop_win32_ebay_nav import _page_socket, _origin
+    from .providers.post_sold_capture_cdp import DirectCdpSession
+    from .marketplace_gate_url import is_marketplace_gate_page
+
+    if not evaluate_native_browser_work_gate().allowed:
+        raise RuntimeError("RECOVERY_GATE_CHANGED")
+    if not _reviewed_transient_error_page(expected, expires):
+        # The owner may already have gone Back. No redundant navigation.
+        _assert_reviewed_browser(expected, expires)
+        return
+    target, socket = _page_socket(expected["targetId"])
+    session = DirectCdpSession(socket, timeout=6, suppress_origin=True)
+    try:
+        history = session.call("Page.getNavigationHistory", {}, timeout=6)
+        index = history.get("currentIndex")
+        entries = history.get("entries")
+        if type(index) is not int or not isinstance(entries, list) or not 0 < index < len(entries):
+            raise RuntimeError("TRANSIENT_BACK_NO_PRIOR_PAGE")
+        prior = entries[index - 1]
+        current = entries[index]
+        if not isinstance(prior, dict) or not isinstance(current, dict):
+            raise RuntimeError("TRANSIENT_BACK_HISTORY_INVALID")
+        url = prior.get("url")
+        if (not isinstance(url, str) or not _origin(url)
+                or is_marketplace_gate_page(url, title=str(prior.get("title") or ""))
+                or urlsplit(url).path not in {"/", "/sch/i.html"}
+                or type(prior.get("id")) is not int):
+            raise RuntimeError("TRANSIENT_BACK_PRIOR_PAGE_UNSAFE")
+        # Read again immediately before the sole navigation. A normal page,
+        # changed target, challenge or gate change must not receive a Back.
+        if not _reviewed_transient_error_page(expected, expires):
+            raise RuntimeError("TRANSIENT_BACK_PAGE_CHANGED")
+        again = session.call("Page.getNavigationHistory", {}, timeout=6)
+        if again != history or not evaluate_native_browser_work_gate().allowed:
+            raise RuntimeError("TRANSIENT_BACK_HISTORY_OR_GATE_CHANGED")
+        _verify_browser(expected, expires, target)
+        session.call("Page.navigateToHistoryEntry", {"entryId": prior["id"]}, timeout=6)
+    finally:
+        session.close()
+
+    # Poll the same target for a bounded period. Any access/security condition
+    # is terminal; never navigate a second time.
+    import time
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if not evaluate_native_browser_work_gate().allowed:
+            raise RuntimeError("RECOVERY_GATE_CHANGED")
+        if not _reviewed_transient_error_page(expected, expires):
+            _assert_reviewed_browser(expected, expires)
+            return
+        time.sleep(0.5)
+    raise RuntimeError("TRANSIENT_BACK_PAGE_NOT_RECOVERED")
+
+
 def run_native_recovery(review_file: Path | None, approval: str) -> dict:
     if approval != APPROVAL or review_file is None:
         raise RuntimeError("OWNER_APPROVAL_REQUIRED")
@@ -592,7 +683,19 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
     browser = review.get("browserIdentity")
     if not isinstance(browser, dict) or set(browser) != {"pid", "sessionId", "targetId", "browserId"}:
         raise RuntimeError("OWNER_REVIEW_BROWSER_IDENTITY_REQUIRED")
-    _assert_reviewed_browser(browser, expires)
+    back_requested = review.get("backOnTransientError", False)
+    if type(back_requested) is not bool:
+        raise RuntimeError("TRANSIENT_BACK_REVIEW_INVALID")
+    if back_requested and (not expired_transient or retry_of is not None
+                           or replacement_for is not None or fresh_sold is not None):
+        raise RuntimeError("TRANSIENT_BACK_REQUIRES_EXACT_EXPIRED_OUTAGE")
+    if back_requested:
+        recorded_http = (incident.get("evidence") or {}).get("documentHttpStatus")
+        if type(recorded_http) is not int or not 500 <= recorded_http <= 599:
+            raise RuntimeError("TRANSIENT_BACK_INCIDENT_HTTP_STATUS_UNVERIFIED")
+    needs_back = back_requested and _reviewed_transient_error_page(browser, expires)
+    if not needs_back:
+        _assert_reviewed_browser(browser, expires)
     if fresh_sold is not None and fresh_sold_page_evidence(browser, expires) != fresh_sold:
         raise RuntimeError("FRESH_AU_SOLD_PAGE_EXPIRED_OR_CHANGED")
     if _reviewed_state() != reviewed or hold_digest(local_hold_path) != local_digest:
@@ -651,6 +754,10 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
             try:
                 if not evaluate_native_browser_work_gate().allowed:
                     raise RuntimeError("RECOVERY_GATE_CHANGED")
+                if needs_back:
+                    write("TRANSIENT_BACK_STARTED")
+                    _back_once_from_reviewed_transient_error(browser, expires)
+                    write("TRANSIENT_BACK_VERIFIED")
                 if different_from is None:
                     result = (_fetch(price_key, attempt_id, expired_transient=True)
                               if use_native_recovery_lane else _fetch(price_key, attempt_id))
@@ -675,13 +782,13 @@ def run_native_recovery(review_file: Path | None, approval: str) -> dict:
                     write("PROBE_GATE_CHANGED")
                     raise RuntimeError("RECOVERY_GATE_CHANGED") from None
                 outcome = classify_exception_outcome(exc, diagnostics=exc.diagnostics)
-                if outcome in {"CHALLENGE_REQUIRED", "EBAY_CHALLENGE_REQUIRED", "EBAY_AUTH_REQUIRED"}:
+                if outcome in {"CHALLENGE_REQUIRED", "EBAY_CHALLENGE_REQUIRED", "EBAY_AUTH_REQUIRED", "EBAY_ACCESS_DENIED_403"}:
                     hold = maybe_record_failure_cooldown(market="AU", message=str(exc), diagnostics=exc.diagnostics,
                                                          source_attempt_id=attempt_id)
                     record_challenge(market="AU", probe_started_at=started,
                                      incident_id=hold.incident_id if hold is not None else None)
                     status = "PROBE_CHALLENGE"
-                elif outcome in {"TEMPORARY_EBAY_SERVER_FAILURE", "EBAY_RATE_LIMITED", "EBAY_ACCESS_DENIED_403"}:
+                elif outcome in {"TEMPORARY_EBAY_SERVER_FAILURE", "EBAY_RATE_LIMITED"}:
                     maybe_record_failure_cooldown(market="AU", message=str(exc), diagnostics=exc.diagnostics,
                                                          source_attempt_id=attempt_id)
                     record_sorry(market="AU", from_probe=True, probe_started_at=started)

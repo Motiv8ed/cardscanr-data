@@ -107,7 +107,7 @@ def test_recovery_accepts_review_without_marketplace_authorization_reference(rev
     ("diagnostics", "expected_status", "expected_availability"),
     (
         ({"providerOutcome": "challenge_required"}, "PROBE_CHALLENGE", "CHALLENGE_REQUIRED"),
-        ({"ownedDailyOutcome": "EBAY_ACCESS_DENIED_403"}, "PROBE_COOLDOWN", "COOLDOWN"),
+        ({"ownedDailyOutcome": "EBAY_ACCESS_DENIED_403"}, "PROBE_CHALLENGE", "CHALLENGE_REQUIRED"),
         ({"failureClass": "EBAY_RATE_LIMITED"}, "PROBE_COOLDOWN", "COOLDOWN"),
     ),
 )
