@@ -104,7 +104,7 @@ def test_error_classification(monkeypatch, outcome, reason, evidence, expected):
     monkeypatch.setattr(recovery, "_verify_browser", lambda *_a: None)
     monkeypatch.setattr(nav, "_read", lambda *_a: ("one", {
         "url":"https://www.ebay.com.au/sch/i.html", "title":"fixture", "body":"fixture",
-        "visibility":"visible", "challengeUi":{},
+        "visibility":"visible", "challengeUi":{}, "documentHttpStatus":503,
     }))
     monkeypatch.setattr(provider, "classify_browser_page_state", lambda **_kw: {
         "outcome":outcome, "reason":reason, "activeChallengeEvidence":evidence})
