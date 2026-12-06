@@ -40,6 +40,7 @@ DEFAULT_POST_SOLD_FINALIZE_SECONDS = 40.0
 _CAPTURE_PHASES = frozenset({
     "bootstrap", "before_connect", "connect", "enumerate", "attach", "readiness", "body",
     "html", "candidates", "provenance", "persist_artifacts",
+    "persist_html", "persist_body", "persist_candidates", "persist_meta", "diagnostic_mirror",
 })
 _CAPTURE_PHASE_PREFIX = b"CARDSCANR_CAPTURE_PHASE="
 
@@ -300,8 +301,10 @@ def run_capture_worker_process(
         )
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
-    time.sleep(0.02)
-    orphans = count_worker_descendants(pid)
+    # wait() already reaped the exact worker. On success the old Windows
+    # helper launched PowerShell merely to query that same exited PID.
+    # Retain the independent check on crashes or uncertain exits.
+    orphans = 0 if proc.poll() == 0 else count_worker_descendants(pid)
     try:
         stdout = (stdout_b or b"").decode("utf-8")
     except UnicodeDecodeError as exc:
