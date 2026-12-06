@@ -3948,7 +3948,20 @@ class EbayBrowserSoldCompsProvider:
             # Persist real capture BEFORE parser execution (diagnostic evidence only).
             from .post_sold_capture import persist_sold_capture_artifact
 
+            # Reuse only the child artifact bound to this exact attempt.
+            # An absent/mismatched path or hash uses the existing durable copy.
+            payload = proc_result.payload or {}
+            expected_html = Path(authoritative_html_path)
+            expected_body = expected_html.with_name(expected_html.stem + "_body.txt")
+            reuse_html = (expected_html if payload.get("authoritativeArtifact") is True
+                          and str(payload.get("html_path") or "") == str(expected_html) else None)
+            reuse_body = (expected_body if reuse_html is not None
+                          and str(payload.get("body_path") or "") == str(expected_body) else None)
             persist_info = persist_sold_capture_artifact(
+                authoritative_html_path=reuse_html,
+                authoritative_html_sha256=payload.get("html_sha256"),
+                authoritative_body_path=reuse_body,
+                authoritative_body_sha256=payload.get("body_sha256"),
                 html=html_doc or body_text,
                 body_text=str((proc_result.payload or {}).get("body_text") or body_text or ""),
                 canonical_itm_href_count=int(
