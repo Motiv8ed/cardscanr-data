@@ -153,6 +153,7 @@ def _update_diagnostic_mirror(slim: dict[str, Any]) -> tuple[bool, str | None]:
         write_utf8_bytes_atomic(
             _LAST_DIR / "last_capture_meta.json",
             json.dumps(pointer, ensure_ascii=False, indent=2),
+            durable=False,  # Non-authoritative diagnostic pointer only.
         )
         # Optional legacy HTML mirror — off by default (avoids Windows replace locks).
         if str(os.environ.get("CARDSCANR_DIAGNOSTIC_MIRROR_HTML") or "").strip() == "1":
@@ -161,6 +162,7 @@ def _update_diagnostic_mirror(slim: dict[str, Any]) -> tuple[bool, str | None]:
                 write_utf8_bytes_atomic(
                     _LAST_DIR / "last_capture.html",
                     Path(str(html_path)).read_text(encoding="utf-8"),
+                    durable=False,
                 )
         return True, None
     except Exception as exc:
@@ -209,6 +211,7 @@ def _emit(payload: dict[str, Any], *, artifact_path: str | None = None) -> int:
                 price_key_id=slim.get("price_key_id"),
                 explicit_path=explicit,
             )
+            _capture_phase("persist_html")
             html_info = write_utf8_bytes_atomic(auth_html, str(html), reject_existing=True)
             slim["html_path"] = html_info["path"]
             slim["html_sha256"] = html_info["sha256"]
@@ -217,6 +220,7 @@ def _emit(payload: dict[str, Any], *, artifact_path: str | None = None) -> int:
             # Sibling authoritative body + candidates (same directory).
             auth_stem = auth_html.with_suffix("")
             if body_text is not None and str(body_text):
+                _capture_phase("persist_body")
                 body_info = write_utf8_bytes_atomic(
                     Path(str(auth_stem) + "_body.txt"),
                     str(body_text),
@@ -227,6 +231,7 @@ def _emit(payload: dict[str, Any], *, artifact_path: str | None = None) -> int:
                 slim["body_length_bytes"] = body_info["byteLength"]
                 slim["body_text_length"] = body_info["charLength"]
             if isinstance(payload.get("candidates"), list):
+                _capture_phase("persist_candidates")
                 cand_path = Path(str(auth_stem) + "_candidates.json")
                 write_utf8_bytes_atomic(
                     cand_path,
@@ -237,6 +242,7 @@ def _emit(payload: dict[str, Any], *, artifact_path: str | None = None) -> int:
                 slim["candidate_count"] = len(payload.get("candidates") or [])
                 slim.pop("candidates", None)
             # Compact authoritative meta next to HTML (not the shared diagnostic dir).
+            _capture_phase("persist_meta")
             meta_path = Path(str(auth_stem) + "_meta.json")
             write_utf8_bytes_atomic(
                 meta_path,
@@ -290,6 +296,7 @@ def _emit(payload: dict[str, Any], *, artifact_path: str | None = None) -> int:
 
     # Diagnostic mirror AFTER authoritative success path — never fatal.
     if slim.get("status") == STATUS_SUCCESS and slim.get("html_path"):
+        _capture_phase("diagnostic_mirror")
         mirror_ok, mirror_warn = _update_diagnostic_mirror(slim)
         slim["diagnosticMirrorUpdated"] = bool(mirror_ok)
         if mirror_warn:
