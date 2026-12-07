@@ -12,6 +12,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from .continuous_worker_policy import classify_continuous_gate
+from .challenge_incident_evidence import describe_incident_evidence
+from .control_plane_incidents import get_incident
 from .native_browser_recovery_status import inspect_native_browser_recovery
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,7 +24,7 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def observe(*, gate_reader=classify_continuous_gate, inspect=inspect_native_browser_recovery):
+def observe(*, gate_reader=classify_continuous_gate, inspect=inspect_native_browser_recovery, incident_reader=get_incident):
     """Only inspect during a verified AU protective hold; never launch Chrome."""
     out = {
         "schema": "native-pricing-recovery-observer-v1",
@@ -48,6 +50,12 @@ def observe(*, gate_reader=classify_continuous_gate, inspect=inspect_native_brow
         before_ids = gate.get("gate", {}).get("activeChallengeIds")
         if not before_ids:
             return out
+        kinds = set()
+        for incident_id in before_ids[:32]:
+            incident = incident_reader(incident_id) or {}
+            kinds.add(describe_incident_evidence(incident.get("evidence")))
+        out["observedFailureKinds"] = sorted(kinds)
+        out["accountWideRestrictionProven"] = False
         view = inspect()
         after = gate_reader(market="AU")
         if (not after.get("stateIntegrityOk") or after.get("gate", {}).get("allowed")
@@ -62,6 +70,8 @@ def observe(*, gate_reader=classify_continuous_gate, inspect=inspect_native_brow
         out["documentNavigationType"] = nav if nav in ("navigate","reload","back_forward","prerender") else None
         if view.get("normalSearchInterface") is True and out["documentHttpStatus"] == 200:
             out.update(status="INTERFACE_RESTORED_ACCESS_REVIEW_REQUIRED",interfaceRestored=True)
+            if kinds == {"HTTP_403_CAUSE_UNDETERMINED"}:
+                out["reviewReason"] = "PRIOR_HTTP_403_CAUSE_UNDETERMINED_INTERFACE_NOW_NORMAL"
         elif out["documentHttpStatus"] == 403:
             out["status"] = "ACCESS_DENIED_PAGE_PRESENT"
         else:
