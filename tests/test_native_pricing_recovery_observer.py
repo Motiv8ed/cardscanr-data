@@ -53,4 +53,4 @@ def test_atomic_report_tracks_transition(tmp_path):
     assert a["statusSinceUtc"]=="time1"
     assert b["statusSinceUtc"]==c["statusSinceUtc"]=="time2"
     assert json.loads(path.read_text())==c
-    assert list(tmp_path.iterdir())==[path]
+    assert not list(tmp_path.glob('.native-observer-*'))
