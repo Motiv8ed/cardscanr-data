@@ -1,0 +1,56 @@
+"""No browser traffic, no gate mutation."""
+import json
+from unittest.mock import Mock
+import pytest
+from cardscanr_market_engine.native_pricing_recovery_observer import observe,publish
+
+def held():
+    return {"workerState":"HARD_STOP","availabilityState":"CHALLENGE_REQUIRED",
+            "activeChallenges":1,"stateIntegrityOk":True,
+            "gate":{"allowed":False,"activeChallengeIds":["incident"]}}
+
+def view(status=200,healthy=True):
+    return {"documentHttpStatus":status,"normalSearchInterface":healthy,
+            "documentNavigationType":"back_forward","ordinaryGateAllowedBefore":False,
+            "ordinaryGateAllowedAfter":False,"activeChallengeCount":1}
+
+def test_restored_interface_is_detected_but_no_restart():
+    inspect=Mock(return_value=view())
+    out=observe(gate_reader=Mock(side_effect=[held(),held()]),inspect=inspect)
+    assert out["status"]=="INTERFACE_RESTORED_ACCESS_REVIEW_REQUIRED"
+    assert out["interfaceRestored"] and out["readOnly"]
+    assert not out["restartAuthorized"] and not out["searchSubmitted"]
+    inspect.assert_called_once()
+
+@pytest.mark.parametrize("http,healthy,expected",[(403,False,"ACCESS_DENIED_PAGE_PRESENT"),(403,True,"ACCESS_DENIED_PAGE_PRESENT"),(200,False,"INTERFACE_NOT_VERIFIED"),(None,True,"INTERFACE_NOT_VERIFIED")])
+def test_no_false_restoration(http,healthy,expected):
+    out=observe(gate_reader=Mock(side_effect=[held(),held()]),inspect=Mock(return_value=view(http,healthy)))
+    assert out["status"]==expected
+    assert not out["interfaceRestored"] and not out["restartAuthorized"]
+
+@pytest.mark.parametrize("state,expected",[({"stateIntegrityOk":False},"GATE_UNVERIFIED"),({"stateIntegrityOk":True,"gate":{"allowed":True}},"NORMAL_GATE_OPEN"),({"stateIntegrityOk":True,"workerState":"PROBE_REQUIRED","activeChallenges":0},"OTHER_HOLD")])
+def test_no_browser_inspection_on_other_states(state,expected):
+    inspect=Mock()
+    assert observe(gate_reader=Mock(return_value=state),inspect=inspect)["status"]==expected
+    inspect.assert_not_called()
+
+def test_changed_gate_never_reports_restoration():
+    second=held();second["gate"]["activeChallengeIds"]=["new"]
+    out=observe(gate_reader=Mock(side_effect=[held(),second]),inspect=Mock(return_value=view()))
+    assert out["status"]=="GATE_CHANGED_DURING_OBSERVATION"
+    assert not out["interfaceRestored"]
+
+def test_unavailable_browser_does_not_leak_exception():
+    out=observe(gate_reader=Mock(return_value=held()),inspect=Mock(side_effect=RuntimeError("secret")))
+    assert out["status"]=="OBSERVATION_UNAVAILABLE"
+    assert "secret" not in json.dumps(out)
+
+def test_atomic_report_tracks_transition(tmp_path):
+    path=tmp_path/"latest.json"
+    a=publish(path,observer=lambda:{"checkedAtUtc":"time1","status":"ERROR"})
+    b=publish(path,observer=lambda:{"checkedAtUtc":"time2","status":"RESTORED"})
+    c=publish(path,observer=lambda:{"checkedAtUtc":"time3","status":"RESTORED"})
+    assert a["statusSinceUtc"]=="time1"
+    assert b["statusSinceUtc"]==c["statusSinceUtc"]=="time2"
+    assert json.loads(path.read_text())==c
+    assert not list(tmp_path.glob('.native-observer-*'))
