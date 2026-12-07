@@ -183,6 +183,24 @@ def _target_evidence(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def describe_incident_evidence(evidence: dict[str, Any] | None) -> str:
+    """Describe what failure-time evidence proves, independent of hold policy.
+
+    Also accepts older stored receipts. A denial without direct page evidence
+    is not a verified account restriction, CAPTCHA, or navigation bug.
+    """
+    e = evidence if isinstance(evidence, dict) else {}
+    if e.get("evidenceQuality") == "GATE_PAGE_OBSERVED":
+        return "DIRECT_GATE_PAGE_OBSERVED"
+    if e.get("documentHttpStatus") == 403:
+        return "HTTP_403_CAUSE_UNDETERMINED"
+    if e.get("providerReportedChallenge") is True:
+        return "PROVIDER_REPORTED_CHALLENGE_UNCORROBORATED"
+    if e.get("evidenceQuality") == "CODE_ONLY_UNCORROBORATED":
+        return "CODE_ONLY_UNCORROBORATED"
+    return "INSUFFICIENT_FAILURE_EVIDENCE"
+
+
 def build_challenge_incident_evidence(
     diagnostics: dict[str, Any] | None,
     *,
@@ -234,7 +252,7 @@ def build_challenge_incident_evidence(
     )
     direct = nav_direct or any(row["directGateEvidence"] for row in scanned)
     code_only = bool(codes) and not direct
-    return {
+    evidence = {
         "schema": EVIDENCE_SCHEMA,
         "failureCategory": category if category in (
             "CHALLENGE_REQUIRED", "AUTH_REQUIRED", "TRANSIENT_EBAY",
@@ -256,3 +274,5 @@ def build_challenge_incident_evidence(
         "automaticResumeAllowed": False,
         "source": "failure_time_provider_diagnostics",
     }
+    evidence["observedFailureKind"] = describe_incident_evidence(evidence)
+    return evidence
