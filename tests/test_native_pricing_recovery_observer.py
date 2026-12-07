@@ -2,7 +2,11 @@
 import json
 from unittest.mock import Mock
 import pytest
-from cardscanr_market_engine.native_pricing_recovery_observer import observe,publish
+from cardscanr_market_engine.native_pricing_recovery_observer import observe as observe_native,publish
+
+def observe(**kwargs):
+    kwargs.setdefault('incident_reader', Mock(return_value={}))
+    return observe_native(**kwargs)
 
 def held():
     return {"workerState":"HARD_STOP","availabilityState":"CHALLENGE_REQUIRED",
@@ -54,3 +58,21 @@ def test_atomic_report_tracks_transition(tmp_path):
     assert b["statusSinceUtc"]==c["statusSinceUtc"]=="time2"
     assert json.loads(path.read_text())==c
     assert not list(tmp_path.glob('.native-observer-*'))
+
+
+def test_legacy_403_receipt_is_not_a_confirmed_account_restriction():
+    read=Mock(return_value={"evidence":{"documentHttpStatus":403,
+        "evidenceQuality":"NO_DIRECT_PAGE_EVIDENCE","providerReportedChallenge":False}})
+    out=observe(gate_reader=Mock(side_effect=[held(),held()]),inspect=Mock(return_value=view()),incident_reader=read)
+    assert out["observedFailureKinds"]==["HTTP_403_CAUSE_UNDETERMINED"]
+    assert out["reviewReason"]=="PRIOR_HTTP_403_CAUSE_UNDETERMINED_INTERFACE_NOW_NORMAL"
+    assert not out["accountWideRestrictionProven"]
+    assert out["interfaceRestored"] and not out["restartAuthorized"]
+    read.assert_called_once_with("incident")
+
+def test_direct_gate_page_remains_distinct_from_uncorroborated_403():
+    out=observe(gate_reader=Mock(side_effect=[held(),held()]),inspect=Mock(return_value=view()),
+        incident_reader=Mock(return_value={"evidence":{"documentHttpStatus":403,"evidenceQuality":"GATE_PAGE_OBSERVED"}}))
+    assert out["observedFailureKinds"]==["DIRECT_GATE_PAGE_OBSERVED"]
+    assert not out["restartAuthorized"]
+    assert "reviewReason" not in out
