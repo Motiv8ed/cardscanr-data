@@ -76,3 +76,36 @@ def test_direct_gate_page_remains_distinct_from_uncorroborated_403():
     assert out["observedFailureKinds"]==["DIRECT_GATE_PAGE_OBSERVED"]
     assert not out["restartAuthorized"]
     assert "reviewReason" not in out
+
+
+def test_403_workflow_exposes_review_stage_not_restart():
+    out=observe(gate_reader=Mock(side_effect=[held(),held()]),inspect=Mock(return_value=view()),
+        incident_reader=Mock(return_value={"recordedAt":"2026-12-07T00:00:00Z",
+            "evidence":{"documentHttpStatus":403,"evidenceQuality":"NO_DIRECT_PAGE_EVIDENCE"}}))
+    review=out["accessDenialReview"]
+    assert review["stage"]=="ACCESS_RESTORATION_VERIFICATION_REQUIRED"
+    assert review["browserRestored"] is True
+    assert review["accessRestorationVerified"] is False
+    assert review["afterVerifiedReconciliation"]=="EXISTING_OWNER_REVIEWED_SINGLE_PROBE"
+    assert review["incidents"][0]["recordedAtUtc"]=="2026-12-07T00:00:00Z"
+    assert not out["restartAuthorized"] and not out["searchSubmitted"]
+
+def test_403_review_does_not_disclose_arbitrary_incident_data():
+    from cardscanr_market_engine.native_pricing_recovery_observer import prepare_403_review
+    review=prepare_403_review("private query",{"recordedAt":"secret","message":"private query",
+        "evidence":{"documentHttpStatus":403,"raw":"private query"}})
+    assert review["incidentId"] is None and review["recordedAtUtc"] is None
+    assert "private query" not in json.dumps(review) and "secret" not in json.dumps(review)
+    assert prepare_403_review("cpi_0123456789abcdef",{})["incidentId"]=="cpi_0123456789abcdef"
+
+def test_403_review_distinguishes_still_denied_browser():
+    out=observe(gate_reader=Mock(side_effect=[held(),held()]),inspect=Mock(return_value=view(403,False)),
+        incident_reader=Mock(return_value={"evidence":{"documentHttpStatus":403}}))
+    assert out["status"]=="ACCESS_DENIED_PAGE_PRESENT"
+    assert not out["accessDenialReview"]["browserRestored"]
+    assert not out["accessDenialReview"]["accessRestorationVerified"]
+
+def test_no_403_review_for_other_incidents():
+    out=observe(gate_reader=Mock(side_effect=[held(),held()]),inspect=Mock(return_value=view()),
+        incident_reader=Mock(return_value={"evidence":{"documentHttpStatus":503}}))
+    assert "accessDenialReview" not in out
