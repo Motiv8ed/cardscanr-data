@@ -373,6 +373,7 @@ def run_worker_loop(
         local_fault_code, read_hold, persist_hold, preclaim_readiness, PreclaimReadinessRetry,
     )
     preclaim_retry = PreclaimReadinessRetry()
+    last_homepage_restore_gate = None
     local_hold_path = config.latest_report_path.parent / "runtime" / "native_pricing_local_fault_hold.json"
 
     while True:
@@ -486,6 +487,23 @@ def run_worker_loop(
                 operation_mode == "PROBE" or not (gate_info.get("gate") or {}).get("allowed")
             )
             if worker_state == "COOLDOWN" or native_gate_closed:
+                # Only restore the browser UI once an exact temporary 5xx outage
+                # has expired. This does not authorize the required recovery probe.
+                if (native_windows and worker_state == "PROBE_REQUIRED"
+                        and gate_info.get("probeAllowed") and not hard
+                        and not budget_reason):
+                    restore_gate = ((gate_info.get("gate") or {}).get("availability") or {}).get("updatedAtUtc")
+                    if restore_gate and restore_gate != last_homepage_restore_gate:
+                        last_homepage_restore_gate = restore_gate
+                        try:
+                            from cardscanr_market_engine.native_transient_homepage_restore import restore_expired_transient_homepage
+                            restore = restore_expired_transient_homepage(
+                                receipt_dir=local_hold_path.parent / "native_transient_homepage_restore",
+                                local_hold_path=local_hold_path,
+                            )
+                            logger(f"[market-engine] transient_homepage_restore={restore['status']} no_search")
+                        except Exception as exc:
+                            logger(f"[market-engine] transient_homepage_restore=FAILED_SAFE errorType={type(exc).__name__}")
                 logger(
                     "[market-engine] "
                     f"cycle={cycle} status={worker_state} market={gate_market} "
