@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -22,6 +23,29 @@ REPORT = ROOT / "reports" / "runtime" / "native_pricing_recovery_observer.json"
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def prepare_403_review(incident_id, incident):
+    """Create a privacy-bounded, read-only support handoff, never authorization."""
+    evidence = incident.get("evidence") or {}
+    iid = incident_id if isinstance(incident_id, str) and re.fullmatch(r"cpi_[0-9a-f]{16}", incident_id) else None
+    raw_time = incident.get("recordedAt")
+    recorded = None
+    if isinstance(raw_time, str) and len(raw_time) <= 40:
+        try:
+            dt = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
+            if dt.tzinfo is not None:
+                recorded = dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        except (ValueError, OverflowError):
+            pass
+    return {
+        "incidentId": iid,
+        "recordedAtUtc": recorded,
+        "documentHttpStatus": 403,
+        "observedFailureKind": describe_incident_evidence(evidence),
+        "market": "AU",
+        "requiredEvidence": "PROVIDER_CONFIRMATION_AUTOMATED_ACCESS_RESTORED_FOR_AFFECTED_WORKFLOW",
+    }
 
 
 def observe(*, gate_reader=classify_continuous_gate, inspect=inspect_native_browser_recovery, incident_reader=get_incident):
@@ -51,9 +75,13 @@ def observe(*, gate_reader=classify_continuous_gate, inspect=inspect_native_brow
         if not before_ids:
             return out
         kinds = set()
+        denial_reviews = []
         for incident_id in before_ids[:32]:
             incident = incident_reader(incident_id) or {}
-            kinds.add(describe_incident_evidence(incident.get("evidence")))
+            evidence = incident.get("evidence") or {}
+            kinds.add(describe_incident_evidence(evidence))
+            if evidence.get("documentHttpStatus") == 403:
+                denial_reviews.append(prepare_403_review(incident_id, incident))
         out["observedFailureKinds"] = sorted(kinds)
         out["accountWideRestrictionProven"] = False
         view = inspect()
@@ -68,6 +96,15 @@ def observe(*, gate_reader=classify_continuous_gate, inspect=inspect_native_brow
         out["documentHttpStatus"] = status if type(status) is int and 100 <= status <= 599 else None
         nav = view.get("documentNavigationType")
         out["documentNavigationType"] = nav if nav in ("navigate","reload","back_forward","prerender") else None
+        if denial_reviews:
+            out["accessDenialReview"] = {
+                "stage": "ACCESS_RESTORATION_VERIFICATION_REQUIRED",
+                "incidents": denial_reviews,
+                "browserRestored": view.get("normalSearchInterface") is True and out["documentHttpStatus"] == 200,
+                "accessRestorationVerified": False,
+                "nextAction": "OBTAIN_PROVIDER_CONFIRMATION_FOR_DENIED_AUTOMATED_ACCESS",
+                "afterVerifiedReconciliation": "EXISTING_OWNER_REVIEWED_SINGLE_PROBE",
+            }
         if view.get("normalSearchInterface") is True and out["documentHttpStatus"] == 200:
             out.update(status="INTERFACE_RESTORED_ACCESS_REVIEW_REQUIRED",interfaceRestored=True)
             if kinds == {"HTTP_403_CAUSE_UNDETERMINED"}:
