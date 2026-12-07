@@ -22,6 +22,7 @@ from ..native_windows_pricing_browser import (
 )
 from ..navigation_runtime_context import PRE_SUBMIT_QUERY_READY, pre_submit_only_requested
 from .post_sold_capture_cdp import CHALLENGE_UI_JS, DirectCdpSession
+from .native_search_trace import NativeSearchTrace, document_snapshot, safe_destination
 
 _HOME = "https://www.ebay.com.au/"
 _ORIGIN = "https://www.ebay.com.au"
@@ -68,10 +69,11 @@ _STATE = "(() => {" + _CONTROLS + r"""
         documentHttpStatus: Number.isInteger(responseStatus) && responseStatus >= 100 && responseStatus <= 599
             ? responseStatus : null,
         documentNavigationType: navigationEntry?.type || null,
+        documentRedirectCount: Number.isInteger(navigationEntry?.redirectCount) ? navigationEntry.redirectCount : null,
         field: !!field, query: field?.value, form: field?.form?.action, method: field?.form?.method,
         submit: !!controls.submit, knownSearchPromo: !!appPromoClose(),
         submitReachable: !!point(controls.submit), fieldReachable: !!point(field),
-        sold: !!controls.sold, visibility: document.visibilityState, challengeUi: """ + _CHALLENGE_UI + """};
+        sold: !!controls.sold, soldDestination: controls.sold?.tagName === 'A' ? controls.sold.href : null, visibility: document.visibilityState, challengeUi: """ + _CHALLENGE_UI + """};
 })()"""
 
 _recovery_guard: ContextVar[Callable[[str | None], None] | None] = ContextVar(
@@ -380,6 +382,7 @@ class NativePageResponseError(RuntimeError):
     def __init__(self, code: str, status: int | None):
         super().__init__(code)
         self.status = status
+        self.document = None
 
 
 def _check_page(state: dict, *, allow_blank: bool = False) -> None:
@@ -418,7 +421,12 @@ def _wait(target: str, ready, *, timeout: float = 25) -> dict:
             _, state = _read(target)
         except (TimeoutError, WebSocketTimeoutException):
             continue
-        _check_page(state, allow_blank=True)
+        try:
+            _check_page(state, allow_blank=True)
+        except NativePageResponseError as exc:
+            # Preserve the actual rejected document, not the last successful page.
+            exc.document = document_snapshot(state)
+            raise
         if ready(state):
             return state
         time.sleep(0.3)
@@ -447,6 +455,7 @@ def navigate_query_to_sold(
     search["stage"] = "initial"
     submitted = sold_click = False
     trace = None
+    search_trace = None
 
     def result(error=None, *, success=False, sold_dates=0):
         return DesktopNavResult(
@@ -516,6 +525,17 @@ def navigate_query_to_sold(
             search["searchSubmissionStarted"] = event.to_dict()
             _require_gate(market)
             search["stage"] = "submit"
+            search["renderedSearchDestination"] = safe_destination(state.get("form"), query)
+            # Observational only. A trace failure does not replace the work gate
+            # or grant permission to submit. Keep the same single click.
+            try:
+                _, search_socket = _page_socket(target)
+                search_trace = NativeSearchTrace(DirectCdpSession(search_socket, timeout=2, suppress_origin=True), query)
+                search_trace.arm()
+            except Exception:
+                search["searchTraceUnavailable"] = True
+            _require_gate(market)
+            verify_recovery_browser(target)
             _activate_control(target, state, "submit")
             submitted = True
             search.update(submitted=True, submit="windows_tab_control_click")
@@ -541,6 +561,7 @@ def navigate_query_to_sold(
             if not ordinary_results(state) or not state.get("sold"):
                 raise RuntimeError("SOLD_CONTROL_CHANGED")
             search["stage"] = "sold_click"
+            search["renderedSoldDestination"] = safe_destination(state.get("soldDestination"), query)
             # Arm passive diagnostics only for the explicitly reviewed recovery.
             # No additional submission or browser navigation is introduced.
             if verify_recovery_browser(target):
@@ -580,7 +601,12 @@ def navigate_query_to_sold(
         search["resultCode"] = error
         if isinstance(exc, NativePageResponseError):
             search["documentHttpStatus"] = exc.status
+            search["rejectedDocument"] = exc.document or document_snapshot(state, query)
+            # Legacy url may still describe the prior document. Explicitly label it.
+            search["resultUrlMayBeStale"] = exc.document is not None
         return result(error)
     finally:
+        if search_trace is not None:
+            search["documentTrace"] = search_trace.finish()
         if trace is not None:
             search["soldTrace"] = trace.finish()
