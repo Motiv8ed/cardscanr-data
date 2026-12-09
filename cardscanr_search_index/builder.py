@@ -106,6 +106,9 @@ CREATE VIRTUAL TABLE cards_fts USING fts5(
 
 CREATE INDEX idx_cards_language ON cards(language);
 CREATE INDEX idx_cards_set_collector ON cards(language, set_id, normalized_collector_number);
+CREATE INDEX idx_cards_number_all ON cards(normalized_collector_number);
+CREATE INDEX idx_cards_number_language ON cards(normalized_collector_number,language);
+CREATE INDEX idx_cards_number_set ON cards(set_id,normalized_collector_number);
 CREATE INDEX idx_cards_name ON cards(language, normalized_canonical_name);
 CREATE INDEX idx_cards_localized_name ON cards(language, normalized_localized_name);
 CREATE INDEX idx_cards_set_name ON cards(language, normalized_set_name);

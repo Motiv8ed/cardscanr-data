@@ -388,6 +388,9 @@ def build_language_pack(
             """,
             tuple(languages),
         )
+        from .number_lookup_gate import install_number_indexes, normalize_stored_numbers
+        install_number_indexes(dest)
+        normalize_stored_numbers(dest)
         if collector_lookup_indexes:
             for name, column in COLLECTOR_LOOKUP_INDEXES:
                 dest.execute(
