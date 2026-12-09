@@ -129,6 +129,8 @@ def build_global_search_index(
         CREATE INDEX cards_language_region ON cards(language,region);
         CREATE INDEX cards_set_number ON cards(canonical_set_id,normalized_collector_number);
         CREATE INDEX cards_language_number ON cards(language,normalized_collector_number);
+        CREATE INDEX idx_cards_number_all ON cards(normalized_collector_number);
+        CREATE INDEX idx_cards_number_language ON cards(normalized_collector_number,language);
         CREATE INDEX cards_rarity ON cards(rarity);
         CREATE INDEX cards_regulation ON cards(regulation_mark);
         CREATE INDEX cards_promo ON cards(promo_status);

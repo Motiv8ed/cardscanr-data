@@ -130,6 +130,8 @@ def _init_pack_db(tmp: Path, source_db: Path) -> sqlite3.Connection:
         dest.execute(sql)
     for sql in index_sql:
         dest.execute(sql)
+    from .number_lookup_gate import install_number_indexes
+    install_number_indexes(dest)
     dest.execute("ATTACH DATABASE ? AS src", (str(source_db),))
     return dest
 
@@ -374,6 +376,8 @@ def build_language_pack(
             """,
             tuple(languages),
         )
+        from .number_lookup_gate import normalize_stored_numbers
+        normalize_stored_numbers(dest)
         fts_count = _rebuild_cards_fts(dest)
         card_count = int(dest.execute("SELECT COUNT(*) FROM cards").fetchone()[0])
         _set_meta(
