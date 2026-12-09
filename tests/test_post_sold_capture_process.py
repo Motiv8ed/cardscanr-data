@@ -56,7 +56,26 @@ class CaptureProcessHardDeadlineTests(unittest.TestCase):
         sold = capture_process_result_to_sold_page(result, x11_sold_state_verified=True)
         self.assertFalse(sold.success)
         self.assertEqual(sold.failure_class, CDP_CAPTURE_PROCESS_TIMEOUT)
+        self.assertEqual(sold.diagnostics["captureProcess"]["lastCapturePhase"], hang_at)
         return elapsed
+
+    def test_calls_share_one_remaining_capture_budget(self) -> None:
+        from unittest.mock import patch
+        from cardscanr_market_engine.providers.post_sold_capture_worker import _capture_call_timeout
+
+        with patch("cardscanr_market_engine.providers.post_sold_capture_worker.time.monotonic",
+                   side_effect=[100.0, 105.0, 106.99]):
+            self.assertEqual(_capture_call_timeout(107.0, 4.0), 4.0)
+            self.assertEqual(_capture_call_timeout(107.0, 4.0), 2.0)
+            with self.assertRaisesRegex(TimeoutError, "capture_soft_deadline_exhausted"):
+                _capture_call_timeout(107.0, 4.0)
+
+    def test_last_phase_only_accepts_known_labels(self) -> None:
+        from cardscanr_market_engine.providers.post_sold_capture_process import _last_capture_phase
+
+        self.assertEqual(_last_capture_phase(b"CARDSCANR_CAPTURE_PHASE=readiness\n"
+                                             b"CARDSCANR_CAPTURE_PHASE=untrusted text\n"), "readiness")
+        self.assertIsNone(_last_capture_phase(b"CARDSCANR_CAPTURE_PHASE=untrusted text\n"))
 
     def test_hang_before_connect(self) -> None:
         elapsed = self._assert_timeout_clean("before_connect")
@@ -150,7 +169,17 @@ class CaptureProcessHardDeadlineTests(unittest.TestCase):
         self.assertLessEqual(elapsed, TEST_DEADLINE + CLEANUP_TOLERANCE)
         self.assertEqual(result.orphan_count_after, 0)
         self.assertNotEqual(result.status, "SUCCESS")
+        self.assertIn("CARDSCANR_CAPTURE_PHASE=bootstrap", result.stderr_raw)
+        self.assertNotIn("NameError", result.stderr_raw)
         print(f"HANG_ELAPSED success_path_unavailable={elapsed:.3f}s status={result.status}", flush=True)
+
+    def test_protocol_output_cannot_be_truncated_to_a_valid_reply(self) -> None:
+        from io import BytesIO
+        from cardscanr_market_engine.providers.post_sold_capture_process import _read_capture_output
+
+        stream = BytesIO(b'noise\n{"status":"SUCCESS"}')
+        self.assertEqual(_read_capture_output(stream, limit=19), b"")
+        self.assertEqual(_read_capture_output(stream, limit=9, tail=True), b'SUCCESS"}')
 
     def test_provenance_gate_rejects_text_only(self) -> None:
         from cardscanr_market_engine.providers.post_sold_capture_process import CaptureProcessResult
@@ -189,3 +218,35 @@ class CaptureProcessArchitectureDocTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_capture_receives_reply_without_waiting_for_inherited_output_handles():
+    import subprocess
+    from unittest.mock import patch
+    from cardscanr_market_engine.providers import post_sold_capture_process as process
+
+    real_popen = subprocess.Popen
+    child = (
+        "import subprocess, sys; "
+        "sleeper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3)']); "
+        "print('CARDSCANR_CAPTURE_PHASE=bootstrap', file=sys.stderr, flush=True); "
+        "print('{\"status\":\"CDP_ENDPOINT_UNAVAILABLE\"}', flush=True)"
+    )
+
+    def start_python(_, **kwargs):
+        return real_popen([sys.executable, "-u", "-c", child], **kwargs)
+
+    with patch.object(process.subprocess, "Popen", side_effect=start_python), patch.object(
+        process, "count_worker_descendants", return_value=0
+    ):
+        result = process.run_capture_worker_process(
+            cdp_endpoint="http://127.0.0.1:9",
+            expected_url=None,
+            expected_query=None,
+            deadline_seconds=2.0,
+        )
+
+    assert result.status == "CDP_ENDPOINT_UNAVAILABLE"
+    assert result.elapsed_ms < 2000
+    assert result.exit_code == 0
+    assert "CARDSCANR_CAPTURE_PHASE=bootstrap" in result.stderr_raw

@@ -24,6 +24,7 @@ from .errors import (
     ProviderIdentityUnavailableError,
     ProviderMarketplaceMismatchError,
     ProviderParseError,
+    ProviderRateLimitedError,
     ProviderTemporaryError,
     ProviderUnsupportedMarketError,
     sanitize_provider_diagnostics,
@@ -2653,7 +2654,11 @@ class EbayBrowserSoldCompsProvider:
 
         self._live_ebay_navigation_count = 0
         au_resilience = au_variant_resilience_enabled(market_country=request.market_country)
-        search_queries = build_provider_search_queries(request, max_attempts=_max_query_attempts())
+        # Native Windows has one durable submission identity per job. A variant
+        # fallback would reuse that consumed identity and discard a healthy capture.
+        # Do not mint another attempt or retry a marketplace error here.
+        native_single_attempt = self._desktop_nav_mode_enabled() and not self._linux_x11_nav_mode_enabled()
+        search_queries = build_provider_search_queries(request, max_attempts=1 if native_single_attempt else _max_query_attempts())
         attempts: list[tuple[ProviderSearchQuery, ProviderResult]] = []
         failed_attempts: list[dict[str, Any]] = []
         aggregate_comps: list[SoldComp] = []
@@ -3124,7 +3129,7 @@ class EbayBrowserSoldCompsProvider:
             )
 
         nav = _run_set_sweep_nav()
-        if au_resilience:
+        if au_resilience and linux_nav:
             nav_diag_pre = nav.diagnostics if isinstance(nav.diagnostics, dict) else {}
             sold_pre = (
                 nav_diag_pre.get("sold") if isinstance(nav_diag_pre.get("sold"), dict) else {}
@@ -3476,7 +3481,7 @@ class EbayBrowserSoldCompsProvider:
                 )
 
             nav = _run_desktop_nav_with_budget()
-            if au_resilience:
+            if au_resilience and self._linux_x11_nav_mode_enabled():
                 nav_diag_pre = nav.diagnostics if isinstance(nav.diagnostics, dict) else {}
                 sold_pre = (
                     nav_diag_pre.get("sold") if isinstance(nav_diag_pre.get("sold"), dict) else {}
@@ -3602,6 +3607,20 @@ class EbayBrowserSoldCompsProvider:
                     "lastGoodRetained": True,
                 },
             )
+        if str(nav.error or "") in {"EBAY_ACCESS_DENIED_403", "EBAY_RATE_LIMITED", "EBAY_DOCUMENT_HTTP_ERROR"}:
+            code = str(nav.error)
+            fail_diag = _desktop_nav_policy_diagnostics(
+                nav=nav, search_diag=search_diag, stage_timings=stage_timings,
+                nav_mode_label=nav_mode_label, search_result_code=search_result_code,
+            )
+            fail_diag.update(
+                ownedDailyOutcome=code, failureClass=code,
+                reason=code.lower(), documentHttpStatus=search_diag.get("documentHttpStatus"),
+                markFresh=False, lastGoodRetained=True,
+            )
+            error_type = (ProviderRateLimitedError if code == "EBAY_RATE_LIMITED"
+                          else ProviderBlockedError)
+            raise error_type(f"{code}: eBay document response stopped pricing", diagnostics=fail_diag)
         if nav.challenge:
             fail_diag = _desktop_nav_policy_diagnostics(
                 nav=nav,
@@ -3640,6 +3659,7 @@ class EbayBrowserSoldCompsProvider:
                 diagnostics=merge_live_navigation_into_diagnostics(
                     {
                         "reason": reason,
+                        "documentHttpStatus": search_diag.get("documentHttpStatus"),
                         "title": nav.title,
                         "url": nav.url,
                         "body": body_for_class,
@@ -3928,7 +3948,20 @@ class EbayBrowserSoldCompsProvider:
             # Persist real capture BEFORE parser execution (diagnostic evidence only).
             from .post_sold_capture import persist_sold_capture_artifact
 
+            # Reuse only the child artifact bound to this exact attempt.
+            # An absent/mismatched path or hash uses the existing durable copy.
+            payload = proc_result.payload or {}
+            expected_html = Path(authoritative_html_path)
+            expected_body = expected_html.with_name(expected_html.stem + "_body.txt")
+            reuse_html = (expected_html if payload.get("authoritativeArtifact") is True
+                          and str(payload.get("html_path") or "") == str(expected_html) else None)
+            reuse_body = (expected_body if reuse_html is not None
+                          and str(payload.get("body_path") or "") == str(expected_body) else None)
             persist_info = persist_sold_capture_artifact(
+                authoritative_html_path=reuse_html,
+                authoritative_html_sha256=payload.get("html_sha256"),
+                authoritative_body_path=reuse_body,
+                authoritative_body_sha256=payload.get("body_sha256"),
                 html=html_doc or body_text,
                 body_text=str((proc_result.payload or {}).get("body_text") or body_text or ""),
                 canonical_itm_href_count=int(

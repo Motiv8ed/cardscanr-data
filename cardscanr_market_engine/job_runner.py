@@ -1520,7 +1520,7 @@ class MarketPriceJobRunner:
                 ):
                     # Probe slot must not stay in_flight after local/browser failures.
                     release_probe_local_failure(now=now, reference=error_message)
-                elif owned_outcome == CHALLENGE_REQUIRED or operational == AVAIL_CHALLENGE:
+                elif owned_outcome in {CHALLENGE_REQUIRED, EBAY_ACCESS_DENIED_403} or operational == AVAIL_CHALLENGE:
                     cooldown_row = None
                     try:
                         if price_key is not None:
@@ -1533,7 +1533,7 @@ class MarketPriceJobRunner:
                         market=(price_key.market_country if price_key is not None else None),
                         incident_id=(cooldown_row.incident_id if cooldown_row is not None else None),
                     )
-                elif owned_outcome in {TEMPORARY_EBAY_SERVER_FAILURE, EBAY_RATE_LIMITED} or owned_outcome == EBAY_ACCESS_DENIED_403 or str(
+                elif owned_outcome in {TEMPORARY_EBAY_SERVER_FAILURE, EBAY_RATE_LIMITED} or str(
                     diag.get("reason") or ""
                 ) in {
                     "ebay_sorry_error_page",

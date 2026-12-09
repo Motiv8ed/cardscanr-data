@@ -22,6 +22,7 @@ from ..native_windows_pricing_browser import (
 )
 from ..navigation_runtime_context import PRE_SUBMIT_QUERY_READY, pre_submit_only_requested
 from .post_sold_capture_cdp import CHALLENGE_UI_JS, DirectCdpSession
+from .native_search_trace import NativeSearchTrace, document_snapshot, safe_destination
 
 _HOME = "https://www.ebay.com.au/"
 _ORIGIN = "https://www.ebay.com.au"
@@ -44,12 +45,35 @@ _CONTROLS = r"""
     };
     const controls = {field, submit: buttons.length === 1 ? buttons[0] : null,
                       sold: sold.length === 1 ? sold[0] : null};
+    // Only the known optional AU app advert, never a login or access dialog.
+    const appPromoClose = () => {
+        if (location.pathname !== '/' || !controls.submit || point(controls.submit)) return null;
+        const dialogs = [...document.querySelectorAll('[role="dialog"].lightbox-dialog')].filter(visible);
+        if (dialogs.length !== 1) return null;
+        const d = dialogs[0];
+        if (d.querySelector('iframe, input, form, [role="alert"]')) return null;
+        const heading = d.querySelector('h1,h2,h3,[role="heading"]');
+        if (heading?.innerText.trim() !== 'Get AU $10.00 off when you purchase in our app!') return null;
+        const r = controls.submit.getBoundingClientRect();
+        if (!d.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))) return null;
+        const buttons = d.querySelectorAll('button.lightbox-dialog__close[aria-label="Close"]');
+        const close = buttons.length === 1 ? buttons[0] : null;
+        return close && !close.disabled && visible(close) && point(close) ? close : null;
+    };
 """
 _CHALLENGE_UI = "(" + CHALLENGE_UI_JS + ")()"
 _STATE = "(() => {" + _CONTROLS + r"""
+    const navigationEntry = performance.getEntriesByType('navigation')[0];
+    const responseStatus = navigationEntry?.responseStatus;
     return {url: location.href, title: document.title, body: document.body?.innerText.slice(0, 60000) || '',
+        documentHttpStatus: Number.isInteger(responseStatus) && responseStatus >= 100 && responseStatus <= 599
+            ? responseStatus : null,
+        documentNavigationType: navigationEntry?.type || null,
+        documentRedirectCount: Number.isInteger(navigationEntry?.redirectCount) ? navigationEntry.redirectCount : null,
         field: !!field, query: field?.value, form: field?.form?.action, method: field?.form?.method,
-        submit: !!controls.submit, sold: !!controls.sold, visibility: document.visibilityState, challengeUi: """ + _CHALLENGE_UI + """};
+        submit: !!controls.submit, knownSearchPromo: !!appPromoClose(),
+        submitReachable: !!point(controls.submit), fieldReachable: !!point(field),
+        sold: !!controls.sold, soldDestination: controls.sold?.tagName === 'A' ? controls.sold.href : null, visibility: document.visibilityState, challengeUi: """ + _CHALLENGE_UI + """};
 })()"""
 
 _recovery_guard: ContextVar[Callable[[str | None], None] | None] = ContextVar(
@@ -186,6 +210,17 @@ def _read(target_id: str | None = None) -> tuple[str, dict]:
     return target, state
 
 
+def renderer_ready_for_target(target: str) -> bool:
+    """Check current tab frames without input, navigation or window changes."""
+    from .native_browser_input import renderer_ready
+    _, socket = _page_socket(target)
+    session = DirectCdpSession(socket, timeout=4, suppress_origin=True)
+    try:
+        return renderer_ready(session)
+    finally:
+        session.close()
+
+
 def _open_home(target: str) -> None:
     _, socket = _page_socket(target)
     session = DirectCdpSession(socket, timeout=6, suppress_origin=True)
@@ -200,21 +235,36 @@ def _open_home(target: str) -> None:
         session.close()
 
 
-def _activate_control(target: str, state: dict, control: str, *, query: str = "", trace=None) -> None:
+def _activate_control(target: str, state: dict, control: str, *, query: str = "", trace=None,
+                      prepare_only: bool = False) -> None:
     """Send input to one verified Chrome tab, with no Windows cursor or focus APIs."""
-    if control not in {"field", "submit", "sold"}:
-        raise ValueError("Unknown pricing control")
+    if control not in {"field", "submit", "sold", "promo"} or (prepare_only and control != "submit"):
+        raise ValueError("Unknown pricing control or action")
 
     _, socket = _page_socket(target)
     session = DirectCdpSession(socket, timeout=4, suppress_origin=True)
     try:
         verify_recovery_browser(target)
+        from .native_browser_input import require_renderer_ready
+        # Refuse before an activation if the actual renderer is suspended.
+        if control == 'submit':
+            require_renderer_ready(session)
         activation_js = "(args) => {" + _CONTROLS + r"""
                 if (location.href !== args.url) return false;
                 if (!['visible', 'hidden'].includes(document.visibilityState)) return 'unknown_visibility';
+                const challenge = """ + _CHALLENGE_UI + """;
+                if (challenge.visibleChallengeText || challenge.visibleCaptchaFrameCount
+                    || challenge.visibleChallengeWidget) return "challenge";
+                if (args.control === 'promo') {
+                    const close = appPromoClose();
+                    if (!close) return false;
+                    close.click();
+                    return true;
+                }
                 const control = controls[args.control];
                 if (!control || (args.control === 'submit' && field.value !== args.query)) return false;
-                if (!args.verifyOnly) control.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
+                if (!args.verifyOnly && !args.prepareOnly)
+                    control.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
                 const targetPoint = e => {
                     if (!args.verifyOnly) return point(e);
                     if (!e || !visible(e) || !Array.isArray(args.expectedPoint)) return null;
@@ -228,9 +278,7 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
                     field.select();
                     return document.activeElement === field;
                 }
-                const challenge = """ + _CHALLENGE_UI + """;
-                if (challenge.visibleChallengeText || challenge.visibleCaptchaFrameCount
-                    || challenge.visibleChallengeWidget) return "challenge";
+                if (args.prepareOnly) return args.control === 'submit';
                 if (args.control === 'sold') {
                     // Use the rendered link, not a constructed filter URL. Restrict
                     // the click to the same search, origin and browsing context.
@@ -263,7 +311,8 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
                 control.click();
                 return true;
             }"""
-        args = {"url": state["url"], "control": control, "query": state.get("query")}
+        args = {"url": state["url"], "control": control, "query": state.get("query"),
+                "prepareOnly": prepare_only}
         activated = session.evaluate_function(activation_js, args, timeout=4)
         if activated == "unknown_visibility":
             raise RuntimeError("NATIVE_PRICING_TAB_STATE_UNKNOWN")
@@ -291,6 +340,8 @@ def _activate_control(target: str, state: dict, control: str, *, query: str = ""
                     raise RuntimeError("CHALLENGE_REQUIRED")
                 if confirmed != activated:
                     raise RuntimeError("SOLD_POINT_RECHECK_FAILED")
+            # Check fresh frames after scrolling, then revalidate the exact hit.
+            require_renderer_ready(session)
             confirm_before_press()
             click_once(session, activated, confirm_before_press=confirm_before_press, trace=trace)
             return
@@ -321,20 +372,44 @@ def _require_gate(market: str) -> None:
         raise RuntimeError("MARKETPLACE_WORK_GATE_BLOCKED")
 
 
+def document_http_status(state: dict) -> int | None:
+    value = state.get("documentHttpStatus")
+    return value if type(value) is int and 100 <= value <= 599 else None
+
+
+class NativePageResponseError(RuntimeError):
+    """Carries only the status code, not account or page content."""
+    def __init__(self, code: str, status: int | None):
+        super().__init__(code)
+        self.status = status
+        self.document = None
+
+
 def _check_page(state: dict, *, allow_blank: bool = False) -> None:
     from .ebay_browser_provider import classify_browser_page_state
 
     url, title, body = state["url"], state["title"], state["body"]
+    http = document_http_status(state)
     classification = classify_browser_page_state(
         url=url, title=title, body_text=body, challenge_ui=state.get("challengeUi"),
-    )["outcome"]
-    if classification == "authentication_required":
-        raise RuntimeError("EBAY_AUTH_REQUIRED")
+    )
+    outcome = classification["outcome"]
+    if outcome == "authentication_required" or http == 401:
+        raise NativePageResponseError("EBAY_AUTH_REQUIRED", http)
+    if http == 403:
+        raise NativePageResponseError("EBAY_ACCESS_DENIED_403", http)
     if (is_marketplace_gate_page(url, title=title, body=body)
-            or classification in {"challenge_detected", "access_blocked", "ambiguous_security_state"}):
-        raise RuntimeError("CHALLENGE_REQUIRED")
-    if "error page" in title.lower() or "/error" in urlsplit(url).path.lower():
-        raise RuntimeError("TEMPORARY_EBAY_SERVER_FAILURE")
+            or classification.get("activeChallengeEvidence")
+            or outcome in {"challenge_detected", "access_blocked", "ambiguous_security_state"}):
+        raise NativePageResponseError("CHALLENGE_REQUIRED", http)
+    if http == 429:
+        raise NativePageResponseError("EBAY_RATE_LIMITED", http)
+    if http is not None and 500 <= http <= 599:
+        raise NativePageResponseError("TEMPORARY_EBAY_SERVER_FAILURE", http)
+    if http is not None and http >= 400:
+        raise NativePageResponseError("EBAY_DOCUMENT_HTTP_ERROR", http)
+    if outcome == "provider_unavailable" or "error page" in title.lower() or "/error" in urlsplit(url).path.lower():
+        raise NativePageResponseError("TEMPORARY_EBAY_SERVER_FAILURE", http)
     if not _origin(url) and not (allow_blank and url == "about:blank"):
         raise RuntimeError("UNEXPECTED_PRICING_ORIGIN")
 
@@ -346,7 +421,12 @@ def _wait(target: str, ready, *, timeout: float = 25) -> dict:
             _, state = _read(target)
         except (TimeoutError, WebSocketTimeoutException):
             continue
-        _check_page(state, allow_blank=True)
+        try:
+            _check_page(state, allow_blank=True)
+        except NativePageResponseError as exc:
+            # Preserve the actual rejected document, not the last successful page.
+            exc.document = document_snapshot(state)
+            raise
         if ready(state):
             return state
         time.sleep(0.3)
@@ -375,6 +455,7 @@ def navigate_query_to_sold(
     search["stage"] = "initial"
     submitted = sold_click = False
     trace = None
+    search_trace = None
 
     def result(error=None, *, success=False, sold_dates=0):
         return DesktopNavResult(
@@ -405,6 +486,12 @@ def navigate_query_to_sold(
             search["stage"] = "search_form"
             state = _wait(target, _search_form)
             search["searchInputLocated"] = True
+            promo_dismissed = False
+            if state.get("knownSearchPromo") and state["url"] == _HOME:
+                _require_gate(market)
+                _activate_control(target, state, "promo")
+                promo_dismissed = True
+                state = _wait(target, lambda s: _search_form(s) and s.get("fieldReachable"), timeout=5)
             if state.get("query") != query:
                 _activate_control(target, state, "field", query=query)
             state = _wait(target, lambda s: _search_form(s) and s.get("query") == query, timeout=8)
@@ -418,6 +505,19 @@ def navigate_query_to_sold(
             state = _wait(target, lambda s: _search_form(s) and s.get("query") == query, timeout=8)
             _require_known_tab_state(state)
             verify_recovery_browser(target)
+            search["stage"] = "submit_preflight"
+            if not promo_dismissed and state.get("knownSearchPromo") and state["url"] == _HOME:
+                _require_gate(market)
+                _activate_control(target, state, "promo")
+                state = _wait(target, lambda s: _search_form(s) and s.get("query") == query
+                              and s.get("submitReachable"), timeout=5)
+            # Check the exact rendered button without clicking. If the UI moves
+            # after this point, the real click still performs the same checks.
+            _activate_control(target, state, "submit", prepare_only=True)
+            if listener_owner() != pid:
+                raise RuntimeError("NATIVE_PRICING_BROWSER_OWNER_CHANGED")
+            _require_gate(market)
+            verify_recovery_browser(target)
             event = emit_search_submission_started(
                 attempt_id=attempt_id, price_key_id=price_key_id, query=query, market=market,
                 currency=os.getenv("CARDSCANR_CURRENCY"), fingerprint=os.getenv("CARDSCANR_FINGERPRINT"),
@@ -425,6 +525,17 @@ def navigate_query_to_sold(
             search["searchSubmissionStarted"] = event.to_dict()
             _require_gate(market)
             search["stage"] = "submit"
+            search["renderedSearchDestination"] = safe_destination(state.get("form"), query)
+            # Observational only. A trace failure does not replace the work gate
+            # or grant permission to submit. Keep the same single click.
+            try:
+                _, search_socket = _page_socket(target)
+                search_trace = NativeSearchTrace(DirectCdpSession(search_socket, timeout=2, suppress_origin=True), query)
+                search_trace.arm()
+            except Exception:
+                search["searchTraceUnavailable"] = True
+            _require_gate(market)
+            verify_recovery_browser(target)
             _activate_control(target, state, "submit")
             submitted = True
             search.update(submitted=True, submit="windows_tab_control_click")
@@ -450,6 +561,7 @@ def navigate_query_to_sold(
             if not ordinary_results(state) or not state.get("sold"):
                 raise RuntimeError("SOLD_CONTROL_CHANGED")
             search["stage"] = "sold_click"
+            search["renderedSoldDestination"] = safe_destination(state.get("soldDestination"), query)
             # Arm passive diagnostics only for the explicitly reviewed recovery.
             # No additional submission or browser navigation is introduced.
             if verify_recovery_browser(target):
@@ -487,7 +599,14 @@ def navigate_query_to_sold(
     except Exception as exc:
         error = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
         search["resultCode"] = error
+        if isinstance(exc, NativePageResponseError):
+            search["documentHttpStatus"] = exc.status
+            search["rejectedDocument"] = exc.document or document_snapshot(state, query)
+            # Legacy url may still describe the prior document. Explicitly label it.
+            search["resultUrlMayBeStale"] = exc.document is not None
         return result(error)
     finally:
+        if search_trace is not None:
+            search["documentTrace"] = search_trace.finish()
         if trace is not None:
             search["soldTrace"] = trace.finish()

@@ -355,6 +355,9 @@ def build_search_index(
             + sample
         )
 
+    from .verified_base_aliases import install_verified_base_aliases
+
+    install_verified_base_aliases(conn, catalogue_root)
     conn.execute("INSERT INTO cards_fts(cards_fts) VALUES('optimize')")
     conn.commit()
     conn.close()

@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -765,6 +766,84 @@ class ProductionPackGateTests(unittest.TestCase):
                 require_nonzero_production_language_counts(
                     {"languages": ["en", "ja"], "languageCounts": {"en": 0, "ja": 0}}
                 )
+
+
+
+class CollectorLookupIndexTests(unittest.TestCase):
+    def test_optional_indexes_are_language_pack_only_and_additive(self) -> None:
+        expected = {
+            "idx_cards_lang_raw_collector_nocase": "collector_number",
+            "idx_cards_lang_norm_collector_nocase": "normalized_collector_number",
+            "idx_cards_lang_printed_collector_nocase": "printed_collector_number",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = _write_mixed_source(root / "source.sqlite")
+            with closing(sqlite3.connect(source)) as db:
+                # An index carried by the source must neither silently opt in
+                # default packs nor advertise an incorrect fast-path definition.
+                db.execute("CREATE INDEX idx_cards_lang_raw_collector_nocase ON cards(language)")
+                db.execute("CREATE INDEX idx_test_unrelated ON cards(set_id)")
+                db.execute(
+                    """UPDATE cards SET collector_number='svP1',
+                       normalized_collector_number='sVp1', printed_collector_number='SvP1'
+                       WHERE language='en'"""
+                )
+                db.commit()
+            original = build_all_packs(
+                source_db=source, output_dir=root / "original", languages=("en", "ja"),
+            )
+            indexed = build_all_packs(
+                source_db=source, output_dir=root / "indexed", languages=("en", "ja"),
+                collector_lookup_indexes=True,
+            )
+            self.assertEqual(original["defaultInstallPackIds"], indexed["defaultInstallPackIds"])
+            orig_packs = {r["packId"]: r for r in original["packs"]}
+            new_packs = {r["packId"]: r for r in indexed["packs"]}
+            self.assertEqual(orig_packs.keys(), new_packs.keys())
+            for pack_id, old in orig_packs.items():
+                with self.subTest(pack=pack_id):
+                    new = new_packs[pack_id]
+                    with (
+                        closing(sqlite3.connect(old["sqlitePath"])) as baseline,
+                        closing(sqlite3.connect(new["sqlitePath"])) as candidate,
+                    ):
+                        for table in ("cards", "card_aliases", "sets", "meta", "cards_fts",
+                                      "sealed_products", "sealed_product_contents", "sealed_products_fts"):
+                            self.assertEqual(
+                                baseline.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall(),
+                                candidate.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall(),
+                            )
+                        query = "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"
+                        before = baseline.execute(query).fetchall()
+                        after = candidate.execute(query).fetchall()
+                        self.assertTrue(any(row[1] == "idx_test_unrelated" for row in before))
+                        self.assertFalse(set(expected) & {row[1] for row in before})
+                        want = set(expected) if pack_id in {"en", "ja"} else set()
+                        self.assertEqual(set(expected) & {row[1] for row in after}, want)
+                        self.assertEqual(before, [row for row in after if row[1] not in want])
+                        if not want:
+                            self.assertEqual(old["sha256"], new["sha256"])
+                        for name in want:
+                            keys = [
+                                (row[2], row[4])
+                                for row in candidate.execute(f"PRAGMA index_xinfo({name})") if row[5]
+                            ]
+                            self.assertEqual(keys, [("language", "BINARY"), (expected[name], "NOCASE")])
+                            column = expected[name]
+                            for predicate, value in (("= ? COLLATE NOCASE", "SVP1"), ("LIKE ?", "SVP%")):
+                                sql = f"SELECT canonical_base_id FROM cards WHERE language=? AND {column} {predicate}"
+                                plan = candidate.execute("EXPLAIN QUERY PLAN " + sql, ("en", value)).fetchall()
+                                self.assertTrue(any(name in row[3] for row in plan), plan)
+                                self.assertEqual(
+                                    baseline.execute(sql, ("en", value)).fetchall(),
+                                    candidate.execute(sql, ("en", value)).fetchall(),
+                                )
+                        if pack_id == "en":
+                            self.assertEqual(
+                                len(candidate.execute("SELECT * FROM cards_fts WHERE cards_fts MATCH 'svp1'").fetchall()),
+                                1,
+                            )
 
 
 if __name__ == "__main__":

@@ -91,10 +91,15 @@ class StartupContractTests(unittest.TestCase):
         worker=source.split("function Ensure-Worker {",1)[1].split("function Ensure-Scheduler {",1)[0]
         for key,value in {"MARKET_WORKER_ENFORCE_SAFETY_BUDGET":"true",
                           "MAX_LIVE_SUBMISSIONS_PER_HOUR":"60",
-                          "MAX_LIVE_SUBMISSIONS_PER_DAY":"300",
                           "MAX_CONSECUTIVE_TRANSIENT_MARKETPLACE_FAILURES":"3",
                           "MAX_TRANSIENT_MARKETPLACE_FAILURES_PER_HOUR":"5"}.items():
             self.assertIn(f'$env:{key} = "{value}"',worker)
+        policy_path = path.parents[1] / "config/native_au_pricing_budget.json"
+        policy = json.loads(policy_path.read_text(encoding="utf8"))
+        self.assertEqual(policy, {"combinedDailyLimit": 300, "reservedRecoverySlots": 1})
+        daily_cap = "$env:MAX_LIVE_SUBMISSIONS_PER_DAY = [string]($dailyPolicy.combinedDailyLimit - $dailyPolicy.reservedRecoverySlots)"
+        self.assertLess(worker.index("config\\native_au_pricing_budget.json"), worker.index(daily_cap))
+        self.assertLess(worker.index(daily_cap), worker.index('$preflight ='))
         self.assertLess(worker.index('Set-NativeWindowsPricingRuntimeScope'), worker.index('$preflight ='))
         scheduler = source.split("function Ensure-Scheduler {", 1)[1].split("function Show-Status", 1)[0]
         self.assertLess(scheduler.index('Set-NativeWindowsPricingRuntimeScope'), scheduler.index('Start-Process'))

@@ -16,13 +16,14 @@ from __future__ import annotations
 import json
 import os
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from cardscanr_market_engine.config import REPORTS_DIR, supabase_secret_key_from_env
+from cardscanr_market_engine.ebay_browser_work_gate import evaluate_ebay_browser_work_gate
 from cardscanr_market_engine.owned_daily_enablement import BUDGET_LEDGER_PATH, STATUS_PATH
 from cardscanr_market_engine.marketplace_ops_state import (
     SUPPORTED_LIVE_MARKETS,
@@ -64,6 +65,49 @@ _DB_HEARTBEAT_GATED_STATES = frozenset(
 )
 
 
+def _logical_python_worker_pids(rows: list[dict]) -> list[int]:
+    """Do not double-count the Windows venv redirector and interpreter.
+
+    Require a direct parent, identical command line and the Scripts-to-base
+    interpreter shape. Incomplete or ambiguous evidence never hides a worker.
+    """
+    by_pid = {
+        row["ProcessId"]: row
+        for row in rows
+        if isinstance(row, dict) and type(row.get("ProcessId")) is int and row["ProcessId"] > 0
+    }
+    redirectors = set()
+    for pid, child in by_pid.items():
+        parent_pid = child.get("ParentProcessId")
+        if type(parent_pid) is not int or parent_pid == pid:
+            continue
+        parent = by_pid.get(parent_pid)
+        if parent is None:
+            continue
+        command = child.get("CommandLine")
+        child_exe = child.get("ExecutablePath")
+        parent_exe = parent.get("ExecutablePath")
+        if (
+            not isinstance(command, str)
+            or not command.strip()
+            or command != parent.get("CommandLine")
+            or not isinstance(child_exe, str)
+            or not isinstance(parent_exe, str)
+            or not child_exe
+            or not parent_exe
+        ):
+            continue
+        child_path, parent_path = PureWindowsPath(child_exe), PureWindowsPath(parent_exe)
+        if (
+            parent_path.parent.name.lower() == "scripts"
+            and child_path.parent.name.lower() != "scripts"
+            and child_path.name.lower() == parent_path.name.lower()
+            and parent_path.name.lower() in {"python.exe", "pythonw.exe"}
+        ):
+            redirectors.add(parent_pid)
+    return sorted(by_pid.keys() - redirectors)
+
+
 def _count_python_workers(needle: str) -> list[int]:
     try:
         import subprocess
@@ -76,15 +120,21 @@ def _count_python_workers(needle: str) -> list[int]:
                 (
                     "Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe'\" | "
                     f"Where-Object {{ $_.CommandLine -like '*{needle}*' }} | "
-                    "Select-Object -ExpandProperty ProcessId"
+                    "Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine | "
+                    "ConvertTo-Json -Compress"
                 ),
             ],
             capture_output=True,
             text=True,
             check=False,
         )
-        return [int(line.strip()) for line in (completed.stdout or "").splitlines() if line.strip().isdigit()]
-    except Exception:
+        if completed.returncode != 0:
+            return []
+        payload = json.loads(completed.stdout.lstrip("\ufeff"))
+        if isinstance(payload, dict):
+            payload = [payload]
+        return _logical_python_worker_pids(payload) if isinstance(payload, list) else []
+    except (OSError, ValueError):
         return []
 
 
@@ -190,6 +240,34 @@ def _market_from_fingerprint_or_key(row: dict, keys_by_id: dict[str, dict]) -> s
     if key:
         return str(key.get("market_country") or "").upper()
     return ""
+
+
+def _au_availability_for_report(*, current: datetime) -> dict:
+    """Project the live-operation gate without claiming or persisting a probe."""
+    gate = evaluate_ebay_browser_work_gate(market="AU", now=current)
+    availability = gate.availability or {}
+    return {
+        "liveAllowed": gate.allowed,
+        "state": gate.availability_state,
+        "nextProbeAt": availability.get("nextProbeAt"),
+        "probeInFlight": gate.probe_in_flight,
+        "lastOutcome": availability.get("lastOutcome"),
+        "stateIntegrityOk": gate.state_integrity_ok,
+        "activeChallenges": gate.active_challenge_count,
+    }
+
+
+def _market_health_with_au_availability(health: str, availability: dict) -> str:
+    """Recent prices show history, not readiness while the live gate is closed."""
+    if not availability["stateIntegrityOk"]:
+        return "ERROR"
+    if health in {"AUTH_REQUIRED", "CHALLENGE_REQUIRED"}:
+        return health
+    if availability["activeChallenges"] or availability["state"] == "CHALLENGE_REQUIRED":
+        return "CHALLENGE_REQUIRED"
+    if not availability["liveAllowed"] and health in {"HEALTHY", "NO_RECENT_SUCCESS"}:
+        return "DEFERRED"
+    return health
 
 
 def build_health_report(*, client: SupabaseMarketEngineClient, now: datetime | None = None) -> dict:
@@ -329,6 +407,10 @@ def build_health_report(*, client: SupabaseMarketEngineClient, now: datetime | N
             else:
                 health = "NO_RECENT_SUCCESS"
 
+        availability = _au_availability_for_report(current=current) if market == "AU" and enabled else None
+        if availability is not None:
+            health = _market_health_with_au_availability(health, availability)
+
         markets[market] = {
             "enabled": enabled,
             "health": health,
@@ -341,6 +423,7 @@ def build_health_report(*, client: SupabaseMarketEngineClient, now: datetime | N
             "authFailuresRecent": len(market_auth),
             "challengeFailuresRecent": len(market_challenge),
             "cooldown": cooldown.to_dict() if cooldown else None,
+            **({"availabilityGate": availability} if availability is not None else {}),
         }
 
     worker_pids = _count_python_workers("workers/market_price_worker.py")

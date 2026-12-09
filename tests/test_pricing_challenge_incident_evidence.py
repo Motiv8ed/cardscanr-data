@@ -49,6 +49,21 @@ _CHALLENGE_DIAG = {
 
 
 class ChallengeIncidentEvidenceTests(unittest.TestCase):
+    def test_403_without_direct_gate_evidence_has_unknown_cause(self) -> None:
+        evidence = build_challenge_incident_evidence(
+            {"documentHttpStatus":403, "url":"https://www.ebay.com.au/sch/i.html",
+             "title":"Error Page | eBay"}, category="CHALLENGE_REQUIRED"
+        )
+        self.assertEqual(evidence["observedFailureKind"], "HTTP_403_CAUSE_UNDETERMINED")
+        self.assertFalse(evidence["automaticResumeAllowed"])
+
+    def test_direct_gate_evidence_takes_precedence_over_status(self) -> None:
+        evidence = build_challenge_incident_evidence(
+            {**_CHALLENGE_DIAG, "documentHttpStatus":403}, category="CHALLENGE_REQUIRED"
+        )
+        self.assertEqual(evidence["observedFailureKind"], "DIRECT_GATE_PAGE_OBSERVED")
+        self.assertFalse(evidence["automaticResumeAllowed"])
+
     def test_challenge_evidence_retains_exact_safe_classification(self) -> None:
         evidence = build_challenge_incident_evidence(
             _CHALLENGE_DIAG, category="CHALLENGE_REQUIRED"

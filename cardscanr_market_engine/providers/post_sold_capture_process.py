@@ -11,6 +11,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,6 +37,21 @@ DEFAULT_CAPTURE_DEADLINE_SECONDS = 25.0
 MAX_CAPTURE_DEADLINE_SECONDS = 30.0
 DEFAULT_GRACE_SECONDS = 1.0
 DEFAULT_POST_SOLD_FINALIZE_SECONDS = 40.0
+_CAPTURE_PHASES = frozenset({
+    "bootstrap", "before_connect", "connect", "enumerate", "attach", "readiness", "body",
+    "html", "candidates", "provenance", "persist_artifacts",
+    "persist_html", "persist_body", "persist_candidates", "persist_meta", "diagnostic_mirror",
+})
+_CAPTURE_PHASE_PREFIX = b"CARDSCANR_CAPTURE_PHASE="
+
+
+def _last_capture_phase(stderr: bytes | None) -> str | None:
+    for line in reversed((stderr or b"").splitlines()):
+        if line.startswith(_CAPTURE_PHASE_PREFIX):
+            value = line[len(_CAPTURE_PHASE_PREFIX):].decode("ascii", errors="ignore")
+            if value in _CAPTURE_PHASES:
+                return value
+    return None
 
 
 def capture_deadline_seconds(default: float = DEFAULT_CAPTURE_DEADLINE_SECONDS) -> float:
@@ -165,6 +181,15 @@ def count_worker_descendants(pid: int | None) -> int:
         return 0
 
 
+def _read_capture_output(stream: Any, *, limit: int, tail: bool = False) -> bytes:
+    size = stream.seek(0, os.SEEK_END)
+    if size > limit and not tail:
+        # Never parse a truncated JSON reply as successful evidence.
+        return b""
+    stream.seek(max(0, size - limit) if tail else 0)
+    return stream.read(min(size, limit))
+
+
 def run_capture_worker_process(
     *,
     cdp_endpoint: str,
@@ -223,8 +248,7 @@ def run_capture_worker_process(
         cmd.extend(["--artifact-path", str(artifact_path)])
 
     popen_kwargs: dict[str, Any] = {
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
+        "stdin": subprocess.DEVNULL,
         "env": env,
         "cwd": str(ROOT),
         # Bytes mode: never decode via Windows charmap.
@@ -235,21 +259,26 @@ def run_capture_worker_process(
     else:
         popen_kwargs["start_new_session"] = True
 
-    proc = subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603 — controlled worker argv
-    pid = int(proc.pid or 0)
-    killed = False
-    try:
-        stdout_b, stderr_b = proc.communicate(timeout=budget)
-    except subprocess.TimeoutExpired:
-        killed = _terminate_process(proc, grace_seconds=grace_seconds)
+    # A Windows pipe reader can wait for an inherited writer even after the
+    # capture child exits. Anonymous temporary files let us wait for the child
+    # itself and keep the last fixed stage after killing a hung child.
+    with tempfile.TemporaryFile(mode="w+b") as out, tempfile.TemporaryFile(mode="w+b") as err:
+        proc = subprocess.Popen(cmd, stdout=out, stderr=err, **popen_kwargs)  # noqa: S603
+        pid = int(proc.pid or 0)
+        killed = False
+        timed_out = False
         try:
-            stdout_b, stderr_b = proc.communicate(timeout=max(1.0, grace_seconds + 1.0))
-        except Exception:
-            stdout_b, stderr_b = b"", b""
-        # Drain may still leave zombies briefly; force tree kill again.
-        if proc.poll() is None:
-            _kill_process_tree(pid)
-            killed = True
+            proc.wait(timeout=max(0.01, budget - (time.monotonic() - started)))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            killed = _terminate_process(proc, grace_seconds=grace_seconds)
+            if proc.poll() is None:
+                _kill_process_tree(pid)
+                killed = True
+        stderr_b = _read_capture_output(err, limit=65536, tail=True)
+        stdout_b = b"" if timed_out else _read_capture_output(out, limit=16 * 1024 * 1024)
+
+    if timed_out:
         elapsed_ms = int((time.monotonic() - started) * 1000)
         time.sleep(0.05)
         orphans = count_worker_descendants(pid)
@@ -259,6 +288,7 @@ def run_capture_worker_process(
                 "status": CDP_CAPTURE_PROCESS_TIMEOUT,
                 "elapsed_ms": elapsed_ms,
                 "deadline_seconds": budget,
+                "lastCapturePhase": _last_capture_phase(stderr_b),
                 "killed": killed,
             },
             elapsed_ms=elapsed_ms,
@@ -271,8 +301,10 @@ def run_capture_worker_process(
         )
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
-    time.sleep(0.02)
-    orphans = count_worker_descendants(pid)
+    # wait() already reaped the exact worker. On success the old Windows
+    # helper launched PowerShell merely to query that same exited PID.
+    # Retain the independent check on crashes or uncertain exits.
+    orphans = 0 if proc.poll() == 0 else count_worker_descendants(pid)
     try:
         stdout = (stdout_b or b"").decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -429,6 +461,7 @@ def capture_process_result_to_sold_page(
                 "killed": result.killed,
                 "orphanCountAfter": result.orphan_count_after,
                 "elapsedMs": result.elapsed_ms,
+                "lastCapturePhase": payload.get("lastCapturePhase"),
             },
             "readiness": payload.get("readiness"),
             "methods": payload.get("methods"),

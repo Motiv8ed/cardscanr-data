@@ -123,3 +123,41 @@ class OwnedDailyPacingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_modest_native_pacing_reverts_on_failure_and_keeps_challenge_halt():
+    from cardscanr_market_engine import owned_daily_outcomes as outcomes
+    from cardscanr_market_engine.owned_daily_pacing import OwnedDailyPacingConfig, OwnedDailyPacingController
+
+    ctl = OwnedDailyPacingController(OwnedDailyPacingConfig(modest_healthy_pacing=True))
+    delays = []
+    for _ in range(9):
+        ctl.observe_outcome(outcomes.UPDATED_FROM_EBAY)
+        delays.append(ctl.next_delay_seconds())
+    assert delays == [90, 90, 225, 90, 90, 195, 75, 75, 195]
+    ctl.observe_outcome(outcomes.TEMPORARY_BROWSER_FAILURE)
+    assert ctl.next_delay_seconds() == 180
+    ctl.observe_outcome(outcomes.UPDATED_FROM_EBAY)
+    assert ctl.next_delay_seconds() == 90
+    ctl.observe_outcome(outcomes.CHALLENGE_REQUIRED)
+    assert ctl.state.browser_halted
+    assert ctl.next_delay_seconds() == 0
+
+
+def test_modest_native_pacing_does_not_override_custom_or_default_off():
+    from cardscanr_market_engine import owned_daily_outcomes as outcomes
+    from cardscanr_market_engine.owned_daily_pacing import OwnedDailyPacingConfig, OwnedDailyPacingController
+
+    for cfg, expected in [
+        (OwnedDailyPacingConfig(), [90, 90, 225]),
+        (OwnedDailyPacingConfig(modest_healthy_pacing=True, min_inter_job_delay_seconds=120), [120, 120, 240]),
+    ]:
+        ctl = OwnedDailyPacingController(cfg)
+        for _ in range(6):
+            ctl.observe_outcome(outcomes.UPDATED_FROM_EBAY)
+            ctl.next_delay_seconds()
+        actual = []
+        for _ in range(3):
+            ctl.observe_outcome(outcomes.UPDATED_FROM_EBAY)
+            actual.append(ctl.next_delay_seconds())
+        assert actual == expected

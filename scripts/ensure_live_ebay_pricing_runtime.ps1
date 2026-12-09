@@ -148,8 +148,15 @@ function Ensure-Worker {
     # Preserve the owner-approved capped trial in canonical source.
     $env:MARKET_WORKER_ENFORCE_SAFETY_BUDGET = "true"
     $env:MARKET_WORKER_MIN_JOB_SPACING_SECONDS = "20"
+    # Keep the capped single-browser trial; only healthy owned-worker waits shorten.
+    $env:OWNED_DAILY_MODEST_HEALTHY_PACING = "true"
     $env:MAX_LIVE_SUBMISSIONS_PER_HOUR = "60"
-    $env:MAX_LIVE_SUBMISSIONS_PER_DAY = "300"
+    # Leave one slot inside the existing combined ceiling for reviewed AU outage recovery.
+    $dailyPolicy = Get-Content -Raw -LiteralPath (Join-Path $repoRoot "config\native_au_pricing_budget.json") | ConvertFrom-Json
+    if ($dailyPolicy.reservedRecoverySlots -ne 1 -or $dailyPolicy.combinedDailyLimit -ne 300) {
+        throw "Invalid native AU pricing daily budget policy"
+    }
+    $env:MAX_LIVE_SUBMISSIONS_PER_DAY = [string]($dailyPolicy.combinedDailyLimit - $dailyPolicy.reservedRecoverySlots)
     $env:MAX_CONSECUTIVE_TRANSIENT_MARKETPLACE_FAILURES = "3"
     $env:MAX_TRANSIENT_MARKETPLACE_FAILURES_PER_HOUR = "5"
 

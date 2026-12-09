@@ -209,6 +209,11 @@ def classify_exception_outcome(
         return PRE_FLIGHT_CONTROL_PLANE_BLOCKED
     if isinstance(exc, (ProviderAuthenticationRequiredError,)):
         return EBAY_AUTH_REQUIRED
+    # Explicit response status must win over generic SORRY wording.
+    if (diag.get("documentHttpStatus") == 403
+            or fail_cls_early == EBAY_ACCESS_DENIED_403
+            or str(diag.get("ownedDailyOutcome") or "") == EBAY_ACCESS_DENIED_403):
+        return EBAY_ACCESS_DENIED_403
     category = classify_provider_failure(text, diagnostics=diag)
     if category == "CHALLENGE_REQUIRED":
         return CHALLENGE_REQUIRED
@@ -216,6 +221,8 @@ def classify_exception_outcome(
         return EBAY_AUTH_REQUIRED
     if category == "DEFERRED":
         return PRE_FLIGHT_CONTROL_PLANE_BLOCKED
+    if diag.get("documentHttpStatus") == 429 or _is_genuine_ebay_rate_limit(exc, text=text, diag=diag):
+        return EBAY_RATE_LIMITED
     # Marketplace Error Page after Sold filter — not a local CDP target-absent bug.
     fail_cls = str(diag.get("failureClass") or "").upper()
     page_cls = str(diag.get("marketplacePageClass") or diag.get("terminal") or "").upper()

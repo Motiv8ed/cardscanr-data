@@ -369,6 +369,12 @@ def run_worker_loop(
     last_transient = None
     healthy_times: list[str] = []
     per_card_submissions_since_sweep = 0
+    from cardscanr_market_engine.native_local_fault_hold import (
+        local_fault_code, read_hold, persist_hold, preclaim_readiness, PreclaimReadinessRetry,
+    )
+    preclaim_retry = PreclaimReadinessRetry()
+    last_homepage_restore_gate = None
+    local_hold_path = config.latest_report_path.parent / "runtime" / "native_pricing_local_fault_hold.json"
 
     while True:
         cycle += 1
@@ -481,6 +487,23 @@ def run_worker_loop(
                 operation_mode == "PROBE" or not (gate_info.get("gate") or {}).get("allowed")
             )
             if worker_state == "COOLDOWN" or native_gate_closed:
+                # Only restore the browser UI once an exact temporary 5xx outage
+                # has expired. This does not authorize the required recovery probe.
+                if (native_windows and worker_state == "PROBE_REQUIRED"
+                        and gate_info.get("probeAllowed") and not hard
+                        and not budget_reason):
+                    restore_gate = ((gate_info.get("gate") or {}).get("availability") or {}).get("updatedAtUtc")
+                    if restore_gate and restore_gate != last_homepage_restore_gate:
+                        last_homepage_restore_gate = restore_gate
+                        try:
+                            from cardscanr_market_engine.native_transient_homepage_restore import restore_expired_transient_homepage
+                            restore = restore_expired_transient_homepage(
+                                receipt_dir=local_hold_path.parent / "native_transient_homepage_restore",
+                                local_hold_path=local_hold_path,
+                            )
+                            logger(f"[market-engine] transient_homepage_restore={restore['status']} no_search")
+                        except Exception as exc:
+                            logger(f"[market-engine] transient_homepage_restore=FAILED_SAFE errorType={type(exc).__name__}")
                 logger(
                     "[market-engine] "
                     f"cycle={cycle} status={worker_state} market={gate_market} "
@@ -579,6 +602,57 @@ def run_worker_loop(
             sleep_func(max(poll_seconds, 30))
             continue
 
+        if native_windows:
+            local_hold = read_hold(local_hold_path)
+            if local_hold is None:
+                from cardscanr_market_engine.gaming_resource_pause import GamingResourcePauseController
+                # No browser work during gaming. A fresh read-only readiness check
+                # is required before the first post-pause claim, and every later claim.
+                if not GamingResourcePauseController().should_block_new_jobs():
+                    local_hold = preclaim_readiness()
+                    if local_hold == "NATIVE_PRICING_RENDERER_NOT_READY":
+                        # Temporary occlusion is not a marketplace incident or a
+                        # persistent fault. No queue claim or provider call here.
+                        logger(f"[market-engine] cycle={cycle} status=RENDERER_WAIT no provider")
+                        _emit_gated_heartbeat(runner, config, cycle=cycle, started_at=started_at,
+                            state="renderer_wait", reason=local_hold,
+                            mode=_heartbeat_gate_mode(continuous=continuous, operation_mode=operation_mode), logger=logger)
+                        if last_cycle:
+                            return 0
+                        sleep_func(max(poll_seconds, 15))
+                        continue
+                    retry_delay = preclaim_retry.next_delay(local_hold)
+                    if retry_delay is not None:
+                        # Return to the top of the loop: budgets, marketplace gate
+                        # and persistent holds are checked afresh before any input.
+                        logger(f"[market-engine] cycle={cycle} status=LOCAL_READINESS_RETRY reason={local_hold} retryAfter={retry_delay}s no provider")
+                        _emit_gated_heartbeat(runner, config, cycle=cycle, started_at=started_at,
+                            state="local_readiness_retry", reason=local_hold,
+                            mode=_heartbeat_gate_mode(continuous=continuous, operation_mode=operation_mode), logger=logger)
+                        if last_cycle:
+                            return 0
+                        sleep_func(max(poll_seconds, retry_delay))
+                        continue
+                    if local_hold:
+                        persist_hold(local_hold_path, local_hold)
+            if local_hold:
+                # Request a reviewed probe only by tightening an otherwise healthy gate.
+                # Existing cooldowns, challenges and in-flight probes win the race.
+                if worker_state == "SELECTING" and str(gate_info.get("availabilityState")) == "HEALTHY":
+                    from cardscanr_market_engine.ebay_availability import request_native_local_recovery_probe
+                    try:
+                        request_native_local_recovery_probe()
+                    except RuntimeError:
+                        pass  # An intervening marketplace hold must remain intact.
+                logger(f"[market-engine] cycle={cycle} status=LOCAL_RUNTIME_HOLD reason={local_hold} no provider")
+                _emit_gated_heartbeat(runner, config, cycle=cycle, started_at=started_at,
+                    state="local_runtime_hold", reason=local_hold,
+                    mode=_heartbeat_gate_mode(continuous=continuous, operation_mode=operation_mode), logger=logger)
+                if last_cycle:
+                    return 0
+                sleep_func(max(poll_seconds, 60))
+                continue
+
         runner._ebay_probe_mode = (  # noqa: SLF001
             worker_state == "PROBE_REQUIRED"
             or operation_mode == "PROBE"
@@ -590,6 +664,7 @@ def run_worker_loop(
         cycle_max_jobs = min(max_jobs, 1) if getattr(runner, "_ebay_probe_mode", False) else max_jobs
         if (
             continuous
+            and not native_windows
             and _ebay_browser_provider(config)
             and _set_sweep_pre_job_gate_ok(worker_state=worker_state, hard=hard)
         ):
@@ -627,7 +702,16 @@ def run_worker_loop(
                 logger(f"[market-engine] set_sweep_cycle_warning={sweep_exc.__class__.__name__}:{sweep_exc}")
         try:
             # eBay-sold freshness (not reference TTL) is enforced in MarketPriceJobRunner.run_job.
-            results = runner.run_once(max_jobs=cycle_max_jobs)
+            results = runner.run_once(max_jobs=1 if native_windows else cycle_max_jobs)
+            # A local runtime fault is not an eBay rate-limit incident. Preserve
+            # the queue and require reviewed recovery rather than spinning.
+            if native_windows:
+                for row in results:
+                    code = local_fault_code(row)
+                    if code:
+                        persist_hold(local_hold_path, code)
+                        logger(f"[market-engine] LOCAL_RUNTIME_HOLD reason={code}")
+                        break
             budget.reload()
         except Exception as exc:
             if not is_transient_worker_error(exc):
@@ -711,6 +795,7 @@ def run_worker_loop(
         )
         if (
             not continuous
+            and not native_windows
             and enforce_budget
             and _ebay_browser_provider(config)
             and _set_sweep_pre_job_gate_ok(worker_state=worker_state, hard=hard)

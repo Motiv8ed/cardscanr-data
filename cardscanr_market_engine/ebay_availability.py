@@ -449,6 +449,24 @@ def browser_work_allowed(
     return True, "EBAY_AVAILABILITY_HEALTHY", snap
 
 
+def request_native_local_recovery_probe(*, path: Path | None = None, now: datetime | None = None) -> EbayAvailabilitySnapshot:
+    """Only tighten a healthy AU gate; never shorten a cooldown or clear an incident."""
+    current = now or utc_now()
+
+    def _apply(snap: EbayAvailabilitySnapshot) -> EbayAvailabilitySnapshot:
+        if snap.state == "HEALTHY" and not snap.probe_in_flight:
+            snap.state = "PROBE_REQUIRED"
+            snap.next_probe_at = current
+            snap.confirmed_healthy = False
+            snap.recovery_health_count = 0
+            snap.last_outcome = "local_runtime_recovery_probe_required"
+        else:
+            raise RuntimeError("LOCAL_RECOVERY_CANNOT_CHANGE_EXISTING_MARKETPLACE_GATE")
+        return snap
+
+    return _mutate_availability(_apply, path=path, now=current, market="AU")
+
+
 def begin_probe(
     *,
     now: datetime | None = None,

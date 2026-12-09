@@ -47,7 +47,7 @@ def test_bounded_input_diagnostics(stage,reason):
 @pytest.mark.parametrize("last_check,expected",[([12,34],None),(None,"SOLD_POINT_RECHECK_FAILED"),("challenge","CHALLENGE_REQUIRED"),("unknown_visibility","NATIVE_PRICING_TAB_STATE_UNKNOWN")])
 def test_activation_rechecks_without_scrolling_and_stops_on_change(monkeypatch,last_check,expected):
     from cardscanr_market_engine.providers import desktop_win32_ebay_nav as nav
-    session=Mock();session.evaluate_function.side_effect=[[12,34],[12,34],last_check]
+    session=Mock();session.evaluate.return_value=True;session.evaluate_function.side_effect=[[12,34],[12,34],last_check]
     monkeypatch.setattr(nav,"_page_socket",lambda _: ("target","fixture-socket"))
     monkeypatch.setattr(nav,"DirectCdpSession",lambda *a,**kw:session)
     monkeypatch.setattr(nav,"_require_gate",lambda _:None)
@@ -58,3 +58,60 @@ def test_activation_rechecks_without_scrolling_and_stops_on_change(monkeypatch,l
     assert "verifyOnly" not in checks[0]
     assert all(c["verifyOnly"] and c["expectedPoint"]==[12,34] for c in checks[1:])
     assert [c.args[1]["type"] for c in session.call.call_args_list]==(["mouseMoved"] if expected else ["mouseMoved","mousePressed","mouseReleased"])
+
+
+def test_delayed_ack_has_bounded_wait_and_never_replays(monkeypatch):
+    from cardscanr_market_engine.providers import native_browser_input as mod
+    monkeypatch.setattr(mod.time,"sleep",lambda _:None)
+    session=Mock();sent=[]
+    def call(command,params,*,timeout):
+        sent.append(params["type"])
+        # Simulated Chrome response latency beyond old four-second deadline.
+        assert 7 < timeout <= 12
+    session.call.side_effect=call
+    click_once(session,[12,34],confirm_before_press=lambda:None)
+    assert sent==["mouseMoved","mousePressed","mouseReleased"]
+
+
+@pytest.mark.parametrize("result,ready", [(True,True),(False,False),(None,False),(1,False)])
+def test_renderer_readiness_requires_exact_positive_frame_evidence(result, ready):
+    from cardscanr_market_engine.providers.native_browser_input import renderer_ready
+    session=Mock(); session.evaluate.return_value=result
+    assert renderer_ready(session) is ready
+    session.call.assert_not_called()
+    assert session.evaluate.call_args.kwargs=={"await_promise":True,"timeout":3}
+
+
+def test_renderer_not_ready_stops_sold_before_any_input(monkeypatch):
+    from cardscanr_market_engine.providers import desktop_win32_ebay_nav as nav
+    session=Mock();session.evaluate_function.return_value=[12,34];session.evaluate.return_value=False
+    monkeypatch.setattr(nav,"_page_socket",lambda _:("target","fixture"))
+    monkeypatch.setattr(nav,"DirectCdpSession",lambda *a,**kw:session)
+    monkeypatch.setattr(nav,"_require_gate",lambda _:None)
+    with pytest.raises(RuntimeError,match="NATIVE_PRICING_RENDERER_NOT_READY"):
+        nav._activate_control("target",{"url":"fixture"},"sold")
+    session.call.assert_not_called()
+
+
+def test_dedicated_chrome_launch_keeps_occluded_renderer_active(monkeypatch, tmp_path):
+    from cardscanr_market_engine import native_windows_pricing_browser as chrome
+    monkeypatch.setattr(chrome,"profile_dir",lambda:tmp_path.resolve())
+    monkeypatch.setattr(chrome,"_executable",lambda:tmp_path/"chrome.exe")
+    args=chrome._launch_args()
+    assert args.count("--disable-backgrounding-occluded-windows")==1
+    assert "--remote-debugging-address=127.0.0.1" in args
+    assert "--remote-debugging-port=9232" in args
+    assert "--no-startup-window" in args
+    assert not any(a.startswith(("--headless","--remote-allow-origins","--disable-web-security")) for a in args)
+
+
+def test_renderer_transport_failure_during_activation_is_local_hold():
+    from cardscanr_market_engine.providers.native_browser_input import require_renderer_ready, renderer_ready
+    from cardscanr_market_engine.native_local_fault_hold import local_fault_code
+    session=Mock(); session.evaluate.side_effect=ConnectionResetError("private socket detail")
+    with pytest.raises(ConnectionResetError):
+        renderer_ready(session)
+    with pytest.raises(RuntimeError,match="^NATIVE_PRICING_RENDERER_NOT_READY$") as error:
+        require_renderer_ready(session)
+    assert local_fault_code({"status":"failed","desktopNav":{"search":{"resultCode":str(error.value)}}})=="NATIVE_PRICING_RENDERER_NOT_READY"
+    session.call.assert_not_called()
