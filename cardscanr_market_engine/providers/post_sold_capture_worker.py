@@ -46,6 +46,7 @@ from cardscanr_market_engine.providers.post_sold_capture import (  # noqa: E402
     assess_document_readiness,
     capture_integrity_ok,
     resolve_authoritative_capture_html_path,
+    configured_capture_storage_root,
     select_sold_page_target,
     write_utf8_bytes_atomic,
 )
@@ -68,6 +69,11 @@ STATUS_SUCCESS = "SUCCESS"
 CDP_CAPTURE_PROCESS_CRASH = "CDP_CAPTURE_PROCESS_CRASH"
 _ARTIFACT_PATH: str | None = None
 _LAST_DIR = ROOT / "reports" / "artifacts" / "post_sold_capture_last"
+
+
+def _diagnostic_mirror_dir() -> Path:
+    configured = configured_capture_storage_root()
+    return configured / "post_sold_capture_last" if configured is not None else _LAST_DIR
 
 
 def _configure_stdio_utf8() -> None:
@@ -131,7 +137,8 @@ def _update_diagnostic_mirror(slim: dict[str, Any]) -> tuple[bool, str | None]:
     Does not copy multi-megabyte HTML into shared last_capture.html by default.
     """
     try:
-        _LAST_DIR.mkdir(parents=True, exist_ok=True)
+        mirror_dir = _diagnostic_mirror_dir()
+        mirror_dir.mkdir(parents=True, exist_ok=True)
         pointer = {
             "artifactPath": slim.get("html_path"),
             "bodyPath": slim.get("body_path"),
@@ -151,7 +158,7 @@ def _update_diagnostic_mirror(slim: dict[str, Any]) -> tuple[bool, str | None]:
             "lastCaptureRole": "developer_diagnostic_pointer_non_authoritative",
         }
         write_utf8_bytes_atomic(
-            _LAST_DIR / "last_capture_meta.json",
+            mirror_dir / "last_capture_meta.json",
             json.dumps(pointer, ensure_ascii=False, indent=2),
             durable=False,  # Non-authoritative diagnostic pointer only.
         )
@@ -160,7 +167,7 @@ def _update_diagnostic_mirror(slim: dict[str, Any]) -> tuple[bool, str | None]:
             html_path = slim.get("html_path")
             if html_path and Path(str(html_path)).is_file():
                 write_utf8_bytes_atomic(
-                    _LAST_DIR / "last_capture.html",
+                    mirror_dir / "last_capture.html",
                     Path(str(html_path)).read_text(encoding="utf-8"),
                     durable=False,
                 )
