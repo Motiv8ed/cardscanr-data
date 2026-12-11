@@ -814,6 +814,24 @@ class SupabaseMarketEngineClient:
         )
         return len(rows)
 
+    def count_refresh_queue_depth_for_markets(self, markets: list[str]) -> int:
+        """Count queued/running work for markets this particular worker can serve."""
+        codes = sorted({str(value).strip().lower() for value in markets})
+        if not codes or any(len(code) != 2 or not code.isascii() or not code.isalpha() for code in codes):
+            raise ValueError("A non-empty market-code allowlist is required")
+        total = 0
+        for code in codes:
+            # Exact case-insensitive market filter; the inner relationship excludes
+            # rows outside the requested market before applying the bounded limit.
+            rows = self._table_get("market_price_refresh_jobs", params={
+                "select": "id,market_price_keys!inner(market_country)",
+                "market_price_keys.market_country": f"ilike.{code}",
+                "status": "in.(queued,running)",
+                "limit": "1000",
+            })
+            total += len(rows)
+        return total
+
     def get_cache_row(self, *, price_key_id: str) -> dict[str, Any] | None:
         rows = self._table_get(
             "market_price_cache",

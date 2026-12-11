@@ -586,11 +586,26 @@ class MarketPriceRefreshScheduler:
         top_reason_counts: dict[str, int] = {}
 
         queue_depth = 0
-        if hasattr(self.client, "count_refresh_queue_depth"):
+        queue_depth_scope = "global"
+        queue_depth_available = True
+        scoped_count = getattr(self.client, "count_refresh_queue_depth_for_markets", None)
+        global_count = getattr(self.client, "count_refresh_queue_depth", None)
+        try:
+            if self.config.allowed_markets and callable(scoped_count):
+                queue_depth = int(scoped_count(self.config.allowed_markets))
+                queue_depth_scope = "allowed_markets"
+            elif callable(global_count):
+                queue_depth = int(global_count() or 0)
+        except Exception:
+            # Fall back to the conservative global depth, never an empty queue.
             try:
-                queue_depth = int(self.client.count_refresh_queue_depth() or 0)
+                if not callable(global_count):
+                    raise RuntimeError("queue depth unavailable")
+                queue_depth = int(global_count())
+                queue_depth_scope = "global_fallback"
             except Exception:
-                queue_depth = 0
+                queue_depth_available = False
+                queue_depth_scope = "unavailable"
         watermarks = QueueWatermarks(
             low=int(self.config.queue_low_watermark),
             high=int(self.config.queue_high_watermark),
@@ -599,7 +614,7 @@ class MarketPriceRefreshScheduler:
             queue_depth=queue_depth,
             watermarks=watermarks,
             max_enqueues_per_run=self.config.max_enqueues_per_run,
-        )
+        ) if queue_depth_available else 0
 
         try:
             from .ebay_scale.set_sweep_worker_hook import record_set_sweep_plan_from_target
@@ -722,6 +737,7 @@ class MarketPriceRefreshScheduler:
                 "queueHighWatermark": self.config.queue_high_watermark,
                 "effectiveEnqueueBudget": enqueue_limit,
                 "queueDepthAtStart": queue_depth,
+                "queueDepthScope": queue_depth_scope,
                 "includeMissingCache": self.config.include_missing_cache,
                 "includeStaleCache": self.config.include_stale_cache,
                 "minPopularityScore": self.config.min_popularity_score,
