@@ -20,6 +20,47 @@ create table pricing_atomic_review.receipts (
 revoke all on pricing_atomic_review.receipts from public, anon, authenticated;
 grant select, insert on pricing_atomic_review.receipts to service_role;
 
+-- Review-only guard: serialize evidence mutations on the parent snapshot.
+-- All evidence writers must use these triggers before this can be deployed.
+create function pricing_atomic_review.guard_evidence_mutation() returns trigger
+language plpgsql security invoker
+set search_path = pg_catalog, public, pricing_atomic_review
+as $
+declare sid uuid;
+begin
+ for sid in select distinct v from unnest(array[
+   case when TG_OP <> 'INSERT' then OLD.snapshot_id else null end,
+   case when TG_OP <> 'DELETE' then NEW.snapshot_id else null end
+ ]) as ids(v) where v is not null order by v
+ loop
+   perform 1 from public.market_price_snapshots where id=sid for update;
+   if not found then raise exception 'evidence_parent_missing'; end if;
+   if exists(select 1 from pricing_atomic_review.receipts where snapshot_id=sid)
+   then raise exception 'sealed_evidence'; end if;
+ end loop;
+ if TG_OP='DELETE' then return OLD; end if;
+ return NEW;
+end;
+$;
+create trigger review_guard_evidence before insert or update or delete
+on public.market_sold_listing_evidence for each row
+execute function pricing_atomic_review.guard_evidence_mutation();
+
+create function pricing_atomic_review.guard_snapshot_mutation() returns trigger
+language plpgsql security invoker
+set search_path = pg_catalog, public, pricing_atomic_review
+as $
+begin
+ if exists(select 1 from pricing_atomic_review.receipts where snapshot_id=OLD.id)
+ then raise exception 'sealed_snapshot'; end if;
+ if TG_OP='DELETE' then return OLD; end if;
+ return NEW;
+end;
+$;
+create trigger review_guard_snapshot before update or delete
+on public.market_price_snapshots for each row
+execute function pricing_atomic_review.guard_snapshot_mutation();
+
 -- Staged snapshots/evidence are unselected until this transaction succeeds.
 -- p_expected_revision=NULL means the caller observed NO cache row, never
 -- "ignore the revision". Caller must have retained the original claim lease.
