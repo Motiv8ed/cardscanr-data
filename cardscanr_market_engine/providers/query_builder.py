@@ -275,6 +275,18 @@ def build_provider_search_queries(
                 )
             )
     else:
+        # AU precision-first for an explicitly requested holo finish. Preserve
+        # full collector number and readable set; no negatives, extra attempts,
+        # graded inference, or changes to the sold-page navigation policy.
+        precision_finish = (
+            request.market_country.upper() == "AU"
+            and request.currency.upper() == "AUD"
+            and str(key.language or "").strip().lower() in {"en", "eng", "english"}
+            and variant in {"holo", "reverse_holo"}
+            and not graded
+            and collector_has_full_number
+            and bool(base_name and readable_set)
+        )
         if uses_catalogue_collector and readable_set:
             attempts.append(
                 (
@@ -296,13 +308,15 @@ def build_provider_search_queries(
             attempts.append(
                 (
                     "name_number_set_unquoted",
-                    [base_name, full_number, readable_set, pokemon],
+                    [base_name, full_number, readable_set, *(variant_terms if precision_finish else []), pokemon],
                     {
                         "queryStyle": "unquoted_discovery",
                         "usesSetName": True,
                         "usesSetCode": False,
                         "usesFullCollectorNumber": True,
                         "primaryDiscoveryQuery": not uses_catalogue_collector,
+                        "usesVariantTerm": precision_finish,
+                        "auPrecisionFinishFirst": precision_finish,
                     },
                 )
             )
