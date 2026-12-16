@@ -1153,17 +1153,23 @@ class SupabaseMarketEngineClient:
         but never rewrites current_market_price, last_updated_at, sample_size, or snapshot.
         """
         payload: dict[str, Any] = {
-            "price_key_id": price_key_id,
             "refresh_status": "completed",
             "last_error_message": (outcome_message or "CHECKED_NO_NEW_EXACT_EVIDENCE")[:1000],
             "next_refresh_due_at": _iso_or_none(next_refresh_due_at),
             "updated_at": _iso_or_none(datetime.now(timezone.utc)),
         }
-        if market_country:
-            payload["market_country"] = str(market_country).upper()
-        if currency:
-            payload["currency"] = str(currency).upper()
-        return self.upsert_cache(payload)
+        # Do not upsert or modify identity/currency on a bookkeeping-only check.
+        # The positive-price predicate is evaluated atomically by the database.
+        # A missing/deleted/nonpositive row must not be silently recreated.
+        params = {
+            "price_key_id": f"eq.{price_key_id}",
+            "current_market_price": "gt.0",
+        }
+        rows = self._table_patch("market_price_cache", payload, params=params)
+        if len(rows) != 1:
+            raise RuntimeError("retained_price_cache_row_missing_or_not_positive")
+        return rows[0]
+
 
     def record_provider_sync_run(
         self,
