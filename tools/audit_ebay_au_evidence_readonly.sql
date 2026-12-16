@@ -33,8 +33,10 @@ WITH bounds AS (
     coalesce(raw_json->>'priceSource'='fallback',false) AS fallback_extraction,
     coalesce(raw_json->>'likely_pick_your_card'='false' AND raw_json->>'likely_bundle_lot'='false'
       AND raw_json->>'priceRangeListing'='false',false) AS single_listing_screen,
-    coalesce(raw_json->>'sourceListingId' ~ '^[0-9]{9,15}$'
-      AND listing_url='https://www.ebay.com.au/itm/'||(raw_json->>'sourceListingId'),false) AS canonical_au_url
+    coalesce(raw_json->>'item_id' ~ '^[0-9]{9,15}$'
+      AND raw_json->>'sourceListingId'='ebay-'||(raw_json->>'item_id')
+      AND listing_url='https://www.ebay.com.au/itm/'||(raw_json->>'item_id')
+      AND listing_url=raw_json->>'normalized_listing_url',false) AS canonical_au_url
   FROM evidence
 ), scored AS (
   SELECT *, full_number AND variant_match AND set_supported AND dated_positive
@@ -45,7 +47,7 @@ WITH bounds AS (
 ), snapshot_screen AS (
   SELECT snapshot_id, bool_and(basic_screen_candidate) AS all_rows_screened,
     count(*) AS included_rows,
-    count(DISTINCT raw_json->>'sourceListingId') AS distinct_listing_ids
+    count(DISTINCT raw_json->>'item_id') AS distinct_listing_ids
   FROM scored GROUP BY snapshot_id
 )
 SELECT b.as_of,
