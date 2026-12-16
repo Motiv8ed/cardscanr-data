@@ -58,14 +58,14 @@ begin
    end if;
    return to_jsonb(r)||jsonb_build_object('replayed',true);
  end if;
- if j.status<>'running' or j.price_key_id is distinct from p_key
+ if j.status is distinct from 'running' or j.price_key_id is distinct from p_key
     or j.attempt_count is distinct from p_attempt or j.worker_id is distinct from p_worker
     or j.locked_at is distinct from p_locked_at or j.created_snapshot_id is not null then
    raise exception 'lease_conflict';
  end if;
  select * into k from public.market_price_keys where id=p_key for update;
- if not found or lower(k.game)<>'pokemon' or lower(k.market_country)<>'au'
-    or lower(k.currency)<>'aud' then raise exception 'scope_conflict'; end if;
+ if not found or lower(k.game) is distinct from 'pokemon' or lower(k.market_country) is distinct from 'au'
+    or lower(k.currency) is distinct from 'aud' then raise exception 'scope_conflict'; end if;
  select * into c from public.market_price_cache where price_key_id=p_key for update;
  if found then
    if p_expected_revision is null or c.updated_at is distinct from p_expected_revision then
