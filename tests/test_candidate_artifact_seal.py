@@ -49,3 +49,29 @@ def test_invalid_candidate_artifact(payload,change):
     assert out["status"]==CAPTURE_INTEGRITY_FAILURE
     assert not any(k in out for k in ("candidates","html","body_text"))
     assert not capture_process_result_to_sold_page(CaptureProcessResult(status="SUCCESS",payload=out),x11_sold_state_verified=True).success
+
+
+@pytest.mark.parametrize("tampered",[False,True])
+def test_subprocess_protocol_propagates_capture_integrity(payload,tampered):
+    """Use real local child stdout, no CDP connection or marketplace call."""
+    import subprocess,sys
+    from cardscanr_market_engine.providers import post_sold_capture_process as process
+    if tampered:
+        path=Path(payload["candidates_path"])
+        path.write_bytes(path.read_bytes().replace(b"12.00",b"99.00"))
+    original=subprocess.Popen
+    def spawn(_args,**kwargs):
+        return original([sys.executable,"-c","print("+repr(json.dumps(payload,ensure_ascii=True))+")"],**kwargs)
+    with patch.object(process.subprocess,"Popen",side_effect=spawn):
+        result=process.run_capture_worker_process(cdp_endpoint="http://127.0.0.1:9",
+            expected_url=None,expected_query=None,deadline_seconds=5)
+    assert result.exit_code==0
+    assert result.success is not tampered
+    assert result.status==(CAPTURE_INTEGRITY_FAILURE if tampered else "SUCCESS")
+    mapped=capture_process_result_to_sold_page(result,x11_sold_state_verified=True)
+    assert mapped.success is not tampered
+    if tampered:
+        assert mapped.failure_class==CAPTURE_INTEGRITY_FAILURE
+        assert "candidates" not in result.payload
+    else:
+        assert result.payload["candidates"][0]["price"]=="AU $12.00"
