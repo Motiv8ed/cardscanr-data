@@ -12,6 +12,12 @@ const validText=x=>typeof x==="string"&&x.trim()===x&&x.length>0;
 const validIdentity=x=>!!x&&fields.every(f=>validText(x[f])&&!["unknown","unreviewed","raw","unspecified"].includes(x[f].toLowerCase()));
 const sameIdentity=(a,b)=>validIdentity(a)&&validIdentity(b)&&fields.every(f=>a[f]===b[f]);
 const validListing=(id,url)=>validText(id)&&/^\d{9,15}$/.test(id)&&typeof url==="string"&&url==="https://www.ebay.com.au/itm/"+id;
+// Production persists ebay-<item_id>; never infer a sale or identity from a URL.
+export function normalizePersistedAuListing(row){
+ const raw=row?.raw_json, id=raw?.item_id, url=row?.listing_url;
+ if(!validListing(id,url)||raw.sourceListingId!=="ebay-"+id||raw.normalized_listing_url!==url)return null;
+ return {sourceListingId:id,listingUrl:url};
+}
 const canonical=x=>Array.isArray(x)?"["+x.map(canonical).join(",")+"]":x!==null&&typeof x==="object"?"{"+Object.keys(x).sort().map(k=>JSON.stringify(k)+":"+canonical(x[k])).join(",")+"}":JSON.stringify(x);
 const digest=x=>createHash("sha256").update(canonical(x)).digest("hex");
 const order=(a,b)=>a.at-b.at||(a.id<b.id?-1:a.id>b.id?1:0);
@@ -64,6 +70,18 @@ export function adapt(read, cfg) {
  for(const e of comps)if(e.included_in_estimate===true){let a=bySnap.get(e.snapshot_id)??[];a.push(e);bySnap.set(e.snapshot_id,a);}
  const established = (s, e) => e.snapshot_id===s.id&&e.price_key_id===s.price_key_id&&e.provider==="ebay_browser"&&e.currency==="AUD"&&Number.isSafeInteger(e.raw_json?.soldAt)&&e.raw_json.soldAt>=0&&e.raw_json.soldAt<=s.at&&e.at<=s.at&&validListing(e.raw_json?.sourceListingId,e.raw_json?.listingUrl)&&sameIdentity(km.get(s.price_key_id)?.identity,e.raw_json?.identity)&&km.get(s.price_key_id)?.marketCountry==="AU"&&km.get(s.price_key_id)?.currency==="AUD"&&e.raw_json?.approvedExactSoldSingle===true&&e.raw_json?.marketCountry==="AU"&&typeof e.sold_price==="number"&&Number.isFinite(e.sold_price)&&e.sold_price>0;
  for(const s of snapshots)if(s.at<start&&s.provider==="ebay_browser"&&s.marketCountry==="AU"&&s.currency==="AUD"&&s.completionProven===true){let ids=prior.get(s.price_key_id)??new Set;for(const e of bySnap.get(s.id)??[])if(established(s,e))ids.add(e.raw_json.sourceListingId);prior.set(s.price_key_id,ids);}
+ // A single listing ID cannot support different price keys. Reject all
+ // implicated receipts, including the first, rather than choosing by job order.
+ const listingKeys=new Map();
+ for(const s of snapshots){
+  if(s.provider!=="ebay_browser"||s.marketCountry!=="AU"||s.currency!=="AUD")continue;
+  for(const e of bySnap.get(s.id)??[]){
+   if(!established(s,e))continue;
+   const id=e.raw_json.sourceListingId;
+   if(!listingKeys.has(id))listingKeys.set(id,new Set());
+   listingKeys.get(id).add(s.price_key_id);
+  }
+ }
  const countedSnapshots=new Set;
  for(const j of finished){
   let r=rm.get(j.id), e=em.get(r?.attemptId), c=cm.get(r?.attemptId), s=sm.get(j.created_snapshot_id), deny=k=>rejected[k]=(rejected[k]??0)+1;
@@ -74,6 +92,7 @@ export function adapt(read, cfg) {
   if(s.provider!=="ebay_browser"||s.marketCountry!=="AU"||s.currency!=="AUD"||r.marketCountry!=="AU"||r.sourceCurrency!=="AUD"||r.currency!=="AUD"||r.fallbackLevel!==0||r.evidenceType!=="completed_sale"||!r.cacheRowId||!["UPDATED_FROM_EBAY","UNCHANGED_FROM_EBAY"].includes(r.outcomeClass)||r.verifiedSuccessFreshness!==s.at||!(Number.isFinite(s.recommended_price)&&s.recommended_price>0)||r.recommendedPrice!==s.recommended_price||countedSnapshots.has(s.id)){deny("not_a_durable_au_ebay_write");continue;}
   const rows=bySnap.get(s.id)??[], ids=new Set(rows.map(e=>e.raw_json?.sourceListingId)), prev=prior.get(j.price_key_id)??new Set;
   if(!rows.length||ids.size!==rows.length||s.included_count!==rows.length||r.includedCount!==rows.length||!rows.every(x=>established(s,x))||![...ids].some(id=>!prev.has(id))){deny("unqualified_or_replayed_evidence");continue;}
+  if([...ids].some(id=>listingKeys.get(id)?.size!==1)){deny("listing_shared_across_price_keys");continue;}
   countedSnapshots.add(s.id);for(const id of ids)prev.add(id);prior.set(j.price_key_id,prev);
   accepted.push({jobId:j.id,snapshotId:s.id,priceKeyId:j.price_key_id,committedAt:j.at,outcome:r.outcomeClass});
   const bucket=Math.floor((j.at-start)/3600000);
@@ -161,5 +180,13 @@ export function selfTest(){
  check("premature terminal rejected",throws(()=>adapt(q=>({...rd(q),hasMore:false}),sealed),"sealed export"));
  check("changed row content rejected",throws(()=>adapt(q=>{const p=rd(q);return q.table==="receipts"?{...p,rows:p.rows.map(x=>({...x,recommendedPrice:11}))}:p},sealed),"sealed export"));
  check("missing trusted manifest rejected",throws(()=>adapt(rd,cfg),"stable export"));
+ const id="100000000000",url="https://www.ebay.com.au/itm/"+id;
+ const row={listing_url:url,raw_json:{item_id:id,sourceListingId:"ebay-"+id,normalized_listing_url:url}};
+ check("persisted eBay ID normalized",normalizePersistedAuListing(row)?.sourceListingId===id);
+ check("mismatched persisted ID rejected",normalizePersistedAuListing({...row,raw_json:{...row.raw_json,sourceListingId:"ebay-100000000001"}})===null);
+ check("mismatched normalized URL rejected",normalizePersistedAuListing({...row,raw_json:{...row.raw_json,normalized_listing_url:url+"?other"}})===null);
+ check("missing numeric item ID rejected",normalizePersistedAuListing({...row,raw_json:{...row.raw_json,item_id:null}})===null);
+ check("lookalike hostname rejected",normalizePersistedAuListing({...row,listing_url:"https://www.ebay.com.au.example/itm/"+id})===null);
+ check("same listing across price keys rejects both",result(2,x=>{const a=x.evidence[0].raw_json,b=x.evidence[1].raw_json;b.sourceListingId=a.sourceListingId;b.listingUrl=a.listingUrl;}).durablePriceReceipts===0);
  return cases;
 }
