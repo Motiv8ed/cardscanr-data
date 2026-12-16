@@ -62,8 +62,8 @@ begin
     or j.attempt_count is distinct from p_attempt or j.worker_id is distinct from p_worker
     or j.locked_at is distinct from p_locked_at then raise exception 'lease_conflict'; end if;
  select * into k from public.market_price_keys where id=p_key for update;
- if not found or lower(k.game)<>'pokemon' or lower(k.market_country)<>'au'
-    or lower(k.currency)<>'aud' then raise exception 'scope_conflict'; end if;
+ if not found or lower(k.game) is distinct from 'pokemon' or lower(k.market_country) is distinct from 'au'
+    or lower(k.currency) is distinct from 'aud' then raise exception 'scope_conflict'; end if;
  select * into c from public.market_price_cache where price_key_id=p_key for update;
  if found then
    if p_expected_revision is null or c.updated_at is distinct from p_expected_revision then
@@ -73,12 +73,12 @@ begin
    if p_expected_revision is not null then raise exception 'cache_revision_conflict'; end if;
  end if;
  select * into s from public.market_price_snapshots where id=p_snapshot for update;
- if not found or s.price_key_id is distinct from p_key or s.provider<>'ebay_browser'
-    or s.marketplace<>'EBAY_AU' or s.recommended_price is null
+ if not found or s.price_key_id is distinct from p_key or s.provider is distinct from 'ebay_browser'
+    or s.marketplace is distinct from 'EBAY_AU' or s.recommended_price is null
     or s.recommended_price::text in ('NaN','Infinity','-Infinity')
-    or s.recommended_price<=0 or s.included_count<1 or s.sample_size<>s.included_count
-    or s.confidence not in ('low','medium','high')
-    or s.created_at<p_locked_at then raise exception 'snapshot_conflict'; end if;
+    or s.recommended_price<=0 or s.included_count is null or s.included_count<1 or s.sample_size is distinct from s.included_count
+    or s.confidence is null or s.confidence not in ('low','medium','high')
+    or s.created_at is null or s.created_at<p_locked_at then raise exception 'snapshot_conflict'; end if;
  if exists(select 1 from public.market_price_refresh_jobs q where q.created_snapshot_id=p_snapshot
            and q.id<>p_job and q.status='completed') then raise exception 'snapshot_already_used'; end if;
  -- Lock included staged rows against updates while validating. This does not
@@ -88,7 +88,7 @@ begin
  where e.snapshot_id=p_snapshot for update;
  select count(*),count(distinct e.listing_url),
  count(*) filter(where e.price_key_id is distinct from p_key
-    or e.provider<>'ebay_browser' or e.marketplace<>'EBAY_AU'
+    or e.provider is distinct from 'ebay_browser' or e.marketplace is distinct from 'EBAY_AU'
     or upper(coalesce(e.currency,''))<>'AUD' or e.sold_date is null
     or e.sold_date>s.created_at or e.sold_price is null or e.sold_price<=0
     or e.sold_price::text in ('NaN','Infinity','-Infinity')
