@@ -25,7 +25,7 @@ grant select, insert on pricing_atomic_review.receipts to service_role;
 create function pricing_atomic_review.guard_evidence_mutation() returns trigger
 language plpgsql security invoker
 set search_path = pg_catalog, public, pricing_atomic_review
-as $
+as $$
 declare sid uuid;
 begin
  for sid in select distinct v from unnest(array[
@@ -41,7 +41,7 @@ begin
  if TG_OP='DELETE' then return OLD; end if;
  return NEW;
 end;
-$;
+$$;
 create trigger review_guard_evidence before insert or update or delete
 on public.market_sold_listing_evidence for each row
 execute function pricing_atomic_review.guard_evidence_mutation();
@@ -49,14 +49,14 @@ execute function pricing_atomic_review.guard_evidence_mutation();
 create function pricing_atomic_review.guard_snapshot_mutation() returns trigger
 language plpgsql security invoker
 set search_path = pg_catalog, public, pricing_atomic_review
-as $
+as $$
 begin
  if exists(select 1 from pricing_atomic_review.receipts where snapshot_id=OLD.id)
  then raise exception 'sealed_snapshot'; end if;
  if TG_OP='DELETE' then return OLD; end if;
  return NEW;
 end;
-$;
+$$;
 create trigger review_guard_snapshot before update or delete
 on public.market_price_snapshots for each row
 execute function pricing_atomic_review.guard_snapshot_mutation();
