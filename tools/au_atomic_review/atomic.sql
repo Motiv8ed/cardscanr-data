@@ -13,7 +13,9 @@ create table pricing_atomic_review.receipts (
   snapshot_id uuid not null unique,
   price_key_id uuid not null,
   cache_id uuid not null,
-  committed_revision timestamptz not null
+  committed_revision timestamptz not null,
+  expected_revision timestamptz,
+  requested_stale_after timestamptz not null
 );
 revoke all on pricing_atomic_review.receipts from public, anon, authenticated;
 grant select, insert on pricing_atomic_review.receipts to service_role;
@@ -52,13 +54,16 @@ begin
  if found then
    if r.attempt is distinct from p_attempt or r.worker is distinct from p_worker
       or r.locked_at is distinct from p_locked_at or r.snapshot_id is distinct from p_snapshot
-      or r.price_key_id is distinct from p_key or j.status<>'completed'
+      or r.price_key_id is distinct from p_key
+      or r.expected_revision is distinct from p_expected_revision
+      or r.requested_stale_after is distinct from p_stale_after
+      or j.status is distinct from 'completed'
       or j.created_snapshot_id is distinct from p_snapshot then
       raise exception 'receipt_identity_conflict';
    end if;
    return to_jsonb(r)||jsonb_build_object('replayed',true);
  end if;
- if j.status<>'running' or j.price_key_id is distinct from p_key
+ if j.status is distinct from 'running' or j.price_key_id is distinct from p_key
     or j.attempt_count is distinct from p_attempt or j.worker_id is distinct from p_worker
     or j.locked_at is distinct from p_locked_at then raise exception 'lease_conflict'; end if;
  select * into k from public.market_price_keys where id=p_key for update;
@@ -128,7 +133,7 @@ begin
  where id=p_job and status='running' and attempt_count=p_attempt
    and worker_id=p_worker and locked_at=p_locked_at;
  if not found then raise exception 'lease_conflict'; end if;
- insert into pricing_atomic_review.receipts values(p_job,p_attempt,p_worker,p_locked_at,p_snapshot,p_key,c.id,rev)
+ insert into pricing_atomic_review.receipts values(p_job,p_attempt,p_worker,p_locked_at,p_snapshot,p_key,c.id,rev,p_expected_revision,p_stale_after)
  returning * into r;
  return to_jsonb(r)||jsonb_build_object('replayed',false);
 end;
