@@ -131,7 +131,13 @@ def _update_diagnostic_mirror(slim: dict[str, Any]) -> tuple[bool, str | None]:
     Does not copy multi-megabyte HTML into shared last_capture.html by default.
     """
     try:
-        _LAST_DIR.mkdir(parents=True, exist_ok=True)
+        # Never block a completed local capture on a second volume.
+        destination = _LAST_DIR
+        if os.getenv("CARDSCANR_FAST_LOCAL_CAPTURE") == "1" and os.getenv("LOCALAPPDATA"):
+            fast = Path(os.environ["LOCALAPPDATA"]) / "CardScanR" / "pricing"
+            if Path(slim["html_path"]).is_relative_to(fast / "post_sold_captures"):
+                destination = fast / "post_sold_capture_last"
+        destination.mkdir(parents=True, exist_ok=True)
         pointer = {
             "artifactPath": slim.get("html_path"),
             "bodyPath": slim.get("body_path"),
@@ -151,7 +157,7 @@ def _update_diagnostic_mirror(slim: dict[str, Any]) -> tuple[bool, str | None]:
             "lastCaptureRole": "developer_diagnostic_pointer_non_authoritative",
         }
         write_utf8_bytes_atomic(
-            _LAST_DIR / "last_capture_meta.json",
+            destination / "last_capture_meta.json",
             json.dumps(pointer, ensure_ascii=False, indent=2),
             durable=False,  # Non-authoritative diagnostic pointer only.
         )
@@ -160,7 +166,7 @@ def _update_diagnostic_mirror(slim: dict[str, Any]) -> tuple[bool, str | None]:
             html_path = slim.get("html_path")
             if html_path and Path(str(html_path)).is_file():
                 write_utf8_bytes_atomic(
-                    _LAST_DIR / "last_capture.html",
+                    destination / "last_capture.html",
                     Path(str(html_path)).read_text(encoding="utf-8"),
                     durable=False,
                 )
