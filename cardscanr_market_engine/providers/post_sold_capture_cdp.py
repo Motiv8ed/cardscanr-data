@@ -57,19 +57,76 @@ COLLECT_CANDIDATES_JS = """
     }
     return { href: link.href || '', anchorText, titleSource };
   };
+  // AU search results also use su-item-card (distinct from s-card).
+  // Keep this scoped to the observed AU layout. These are displayed amounts,
+  // not evidence of actual paid price, exact printing or precise condition.
+  const auPage = ['www.ebay.com.au', 'ebay.com.au'].includes(location.hostname);
+  const auSelector = '.srp-results li.su-item-card';
+  const visible = (e) => e.getClientRects().length &&
+    getComputedStyle(e).visibility === 'visible' &&
+    !getComputedStyle(e).textDecorationLine.includes('line-through') &&
+    !e.closest('s, del, strike, [aria-hidden="true"]');
+  const auItem = (href) => {
+    try {
+      const u = new URL(href, location.href);
+      if (u.protocol !== 'https:' || !['www.ebay.com.au','ebay.com.au'].includes(u.hostname)
+          || u.username || u.password || u.port) return '';
+      const m = u.pathname.match(/^\\/itm\\/(?:[^/]+\\/)?([0-9]{9,15})\\/?$/);
+      return m ? m[1] : '';
+    } catch (_) { return ''; }
+  };
   const usefulParent = (anchor) => {
-    const selectors = ['li.s-card', 'li.s-item', '.s-item', '.srp-results li', '[data-view]'];
+    const selectors = [...(auPage ? [auSelector] : []), 'li.s-card', 'li.s-item', '.s-item', '.srp-results li', '[data-view]'];
     for (const selector of selectors) {
       const node = anchor.closest(selector);
       if (node) return node;
     }
     return anchor.parentElement || anchor;
   };
-  const hasModernCards = !!document.querySelector('li.s-card');
+  const hasModernCards = !!document.querySelector('li.s-card') || (auPage && !!document.querySelector(auSelector));
   const seen = new Set();
   const out = [];
   const add = (node, source) => {
     if (!node || out.length >= maxResults) return;
+    const auCard = auPage && node.closest('li.su-item-card');
+    if (auCard) {
+      if (!auCard.matches(auSelector)) return;
+      const ids = new Set([...auCard.querySelectorAll('a[href*="/itm/"]')]
+        .map(a => auItem(a.href)).filter(Boolean));
+      if (ids.size !== 1) return;
+      const id = [...ids][0];
+      const key = 'https://www.ebay.com.au/itm/' + id;
+      if (seen.has(key)) return;
+      const prices = [...auCard.querySelectorAll('.su-item-card__price')].filter(visible);
+      const dates = [...auCard.querySelectorAll('.signal')].filter(visible)
+        .map(e => norm(e.innerText)).filter(t => /^Sold\\s+\\d/i.test(t));
+      // Reject missing/ambiguous structured fields; never fall back to whole-card
+      // text on this layout. Preserve the full range for downstream rejection.
+      if (prices.length !== 1 || dates.length !== 1) return;
+      const priceText = norm(prices[0].innerText);
+      if (!priceText) return;
+      const title = textOf(auCard, ['.su-item-card__title']);
+      if (!title) return;
+      const subtitles = [...auCard.querySelectorAll('.su-item-card__subtitle')].filter(visible)
+        .map(e => norm(e.innerText)).filter(Boolean);
+      const precise = [...new Set(subtitles.filter(t =>
+        /^(near mint|lightly played|moderately played|heavily played|damaged)$/i.test(t))
+        .map(t => t.toLowerCase()))];
+      const generic = [...new Set(subtitles.filter(t =>
+        /^(pre-owned|pre owned|brand new|new|used)$/i.test(t)).map(t => t.toLowerCase()))];
+      const conditionText = precise.length === 1 ? precise[0] :
+        (precise.length === 0 && generic.length === 1 ? generic[0] : '');
+      seen.add(key);
+      out.push({
+        source: auSelector, href: key, anchorText: '', title,
+        titleSource: 'su-item-card__title', priceText,
+        shippingText: textOf(auCard, ['.su-item-card__shipping', '.s-item__shipping', '.s-item__logisticsCost']),
+        soldDateText: dates[0], conditionText,
+        itemLocationText: textOf(auCard, ['.s-item__location', '.s-item__itemLocation']),
+        text: blockText(auCard.innerText)
+      });
+      return;
+    }
     const modern = node.closest('li.s-card');
     if (modern) node = modern;
     // Do not treat unrelated recommendation or navigation links on a modern
@@ -132,7 +189,7 @@ COLLECT_CANDIDATES_JS = """
       text
     });
   };
-  for (const selector of ['li.s-card', 'li.s-item', '.s-item', '.srp-results li']) {
+  for (const selector of [...(auPage ? [auSelector] : []), 'li.s-card', 'li.s-item', '.s-item', '.srp-results li']) {
     document.querySelectorAll(selector).forEach((node) => add(node, selector));
   }
   document.querySelectorAll('a[href*="/itm/"]').forEach((anchor) => add(usefulParent(anchor), 'a[href*="/itm/"]'));
