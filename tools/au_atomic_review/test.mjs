@@ -27,6 +27,11 @@ async function expectFail(name,fn,pattern){await assert.rejects(fn,pattern);cons
 await seed();let receipt=await commit();assert.equal(receipt.replayed,false);assert.equal(Number((await row()).current_market_price),21);assert.equal(Number((await row()).reference_price),7);assert.equal((await db.query('select status from market_price_refresh_jobs')).rows[0].status,'completed');console.log('PASS atomic existing');passes++;
 await db.exec("update market_price_cache set current_market_price=99,updated_at=clock_timestamp()");let before=await row();assert.equal((await commit()).replayed,true);assert.deepEqual(await row(),before);console.log('PASS idempotent retry preserves newer cache');passes++;
 await expectFail('retry different lease',()=>commit({attempt:2}),/receipt_identity_conflict/);
+await expectFail('retry different original revision',()=>commit({revision:lease}),/receipt_identity_conflict/);
+await expectFail('retry different freshness request',()=>commit({due:'2098-01-01T00:00:00Z'}),/receipt_identity_conflict/);
+assert.deepEqual(await row(),before);
+await seed(false);await commit({revision:null});assert.equal((await commit({revision:null})).replayed,true);
+await expectFail('retry first insert with nonnull revision',()=>commit(),/receipt_identity_conflict/);
 await seed(false);await commit({revision:null});assert.equal(Number((await row()).current_market_price),21);console.log('PASS first insert');passes++;
 await seed();before=await row();await expectFail('first insert conflict',()=>commit({revision:null}),/cache_revision_conflict/);assert.deepEqual(await row(),before);
 await expectFail('stale revision',()=>commit({revision:lease}),/cache_revision_conflict/);assert.deepEqual(await row(),before);
