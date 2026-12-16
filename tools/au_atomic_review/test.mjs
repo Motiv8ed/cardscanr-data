@@ -26,6 +26,12 @@ async function row(){return (await db.query('select * from market_price_cache'))
 async function expectFail(name,fn,pattern){await assert.rejects(fn,pattern);console.log('PASS '+name);passes++;}
 await seed();let receipt=await commit();assert.equal(receipt.replayed,false);assert.equal(Number((await row()).current_market_price),21);assert.equal(Number((await row()).reference_price),7);assert.equal((await db.query('select status from market_price_refresh_jobs')).rows[0].status,'completed');console.log('PASS atomic existing');passes++;
 await db.exec("update market_price_cache set current_market_price=99,updated_at=clock_timestamp()");let before=await row();assert.equal((await commit()).replayed,true);assert.deepEqual(await row(),before);console.log('PASS idempotent retry preserves newer cache');passes++;
+await expectFail('sealed evidence update',()=>db.exec("update market_sold_listing_evidence set sold_price=1"),/sealed_evidence/);
+await expectFail('sealed evidence delete',()=>db.exec("delete from market_sold_listing_evidence"),/sealed_evidence/);
+await expectFail('sealed evidence insert',()=>db.exec("insert into market_sold_listing_evidence(price_key_id,snapshot_id,provider,marketplace,currency,sold_date,sold_price,listing_url,included_in_estimate) select price_key_id,snapshot_id,provider,marketplace,currency,sold_date,sold_price,'https://www.ebay.com.au/itm/999999999999',true from market_sold_listing_evidence limit 1"),/sealed_evidence/);
+await expectFail('sealed snapshot update',()=>db.exec("update market_price_snapshots set recommended_price=1"),/sealed_snapshot/);
+await expectFail('sealed snapshot delete',()=>db.exec("delete from market_price_snapshots"),/sealed_snapshot/);
+assert.deepEqual(await row(),before);
 await expectFail('retry different lease',()=>commit({attempt:2}),/receipt_identity_conflict/);
 await expectFail('retry different original revision',()=>commit({revision:lease}),/receipt_identity_conflict/);
 await expectFail('retry different freshness request',()=>commit({due:'2098-01-01T00:00:00Z'}),/receipt_identity_conflict/);
