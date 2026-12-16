@@ -6,7 +6,9 @@ wall-clock deadline.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import os
 import signal
 import subprocess
@@ -359,6 +361,7 @@ def run_capture_worker_process(
             payload = {"status": status, "error": "empty_worker_output"}
 
     payload = _hydrate_capture_payload(payload)
+    status = str(payload.get("status") or status)
 
     return CaptureProcessResult(
         status=status,
@@ -415,20 +418,41 @@ def _hydrate_capture_payload(payload: dict[str, Any]) -> dict[str, Any]:
             if isinstance(out["hydrateErrors"], list):
                 out["hydrateErrors"].append(f"body:{type(exc).__name__}:{exc}")
     candidates_path = out.get("candidates_path") or out.get("candidatesPath")
-    if candidates_path and not out.get("candidates"):
-        if _is_shared_diagnostic_capture_path(candidates_path):
-            out.setdefault("hydrateErrors", [])
-            if isinstance(out["hydrateErrors"], list):
-                out["hydrateErrors"].append("refused_shared_diagnostic_candidates_path")
-        else:
-            try:
-                loaded = json.loads(Path(str(candidates_path)).read_text(encoding="utf-8"))
-                if isinstance(loaded, list):
-                    out["candidates"] = loaded
-            except Exception as exc:
-                out.setdefault("hydrateErrors", [])
-                if isinstance(out["hydrateErrors"], list):
-                    out["hydrateErrors"].append(f"candidates:{type(exc).__name__}:{exc}")
+    if candidates_path or any(k in out for k in ("candidates_sha256", "candidates_length_bytes")):
+        try:
+            if not candidates_path or not html_path or _is_shared_diagnostic_capture_path(candidates_path):
+                raise ValueError("candidate_path_invalid")
+            path = Path(str(candidates_path))
+            html = Path(str(html_path))
+            expected = html.with_name(html.stem + "_candidates.json")
+            if path.resolve() != expected.resolve() or path.is_symlink():
+                raise ValueError("candidate_path_mismatch")
+            digest = out.get("candidates_sha256")
+            size = out.get("candidates_length_bytes")
+            count = out.get("candidate_count")
+            if (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                    or type(size) is not int or not 0 < size <= 16_000_000
+                    or type(count) is not int or not 0 <= count <= 10000):
+                raise ValueError("candidate_seal_missing_or_invalid")
+            # Read the exact bytes once, with a bounded read, then parse those bytes.
+            with path.open("rb") as stream:
+                data = stream.read(size + 1)
+            if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+                raise ValueError("candidate_seal_mismatch")
+            loaded = json.loads(data.decode("utf-8"))
+            if not isinstance(loaded, list) or len(loaded) != count or any(not isinstance(x, dict) for x in loaded):
+                raise ValueError("candidate_shape_mismatch")
+            # A worker-provided inline copy must not supersede the sealed file.
+            if "candidates" in out and out["candidates"] != loaded:
+                raise ValueError("candidate_inline_mismatch")
+            out["candidates"] = loaded
+        except (OSError, ValueError, TypeError, UnicodeError) as exc:
+            out.pop("candidates", None)
+            out.pop("html", None)
+            out.pop("body_text", None)
+            out["status"] = CAPTURE_INTEGRITY_FAILURE
+            out["error"] = "candidate_artifact_integrity_failed"
+            out["hydrateErrors"] = ["candidates:" + type(exc).__name__]
     return out
 
 
@@ -439,7 +463,7 @@ def capture_process_result_to_sold_page(
 ) -> SoldPageCaptureResult:
     """Map process result into SoldPageCaptureResult for provider integration."""
     payload = result.payload if isinstance(result.payload, dict) else {}
-    success = result.success and bool(payload.get("body_text") or payload.get("html"))
+    success = result.success and payload.get("status", result.status) == "SUCCESS" and bool(payload.get("body_text") or payload.get("html"))
     out = SoldPageCaptureResult(
         success=False,
         x11_sold_state_verified=bool(x11_sold_state_verified),
@@ -486,6 +510,8 @@ def capture_process_result_to_sold_page(
         "meta_path",
         "html_sha256",
         "body_sha256",
+        "candidates_sha256",
+        "candidates_length_bytes",
         "html_length_bytes",
         "html_length",
         "job_id",
