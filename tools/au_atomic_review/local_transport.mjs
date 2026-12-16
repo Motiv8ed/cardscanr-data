@@ -9,13 +9,15 @@ const snap='00000000-0000-0000-0000-000000000003';
 const lease='2026-01-01T00:00:00Z', revision='2026-01-02T00:00:00Z';
 await db.exec(await readFile(new URL('./fixture.sql',import.meta.url),'utf8'));
 await db.exec(await readFile(new URL('./atomic.sql',import.meta.url),'utf8'));
+await db.exec(await readFile(new URL('./check_finalize.sql',import.meta.url),'utf8'));
+const checkArgs=['p_job','p_attempt','p_worker','p_locked_at','p_key','p_expected_revision','p_outcome','p_reason','p_next_due'];
 const args=['p_job','p_attempt','p_worker','p_locked_at','p_key','p_snapshot','p_expected_revision','p_stale_after'];
 async function state(){
   const read=async table=>(await db.query('select to_jsonb(t) as row from '+table+' t')).rows.map(r=>r.row);
-  return {cache:await read('market_price_cache'),jobs:await read('market_price_refresh_jobs'),receipts:await read('pricing_atomic_review.receipts')};
+  return {cache:await read('market_price_cache'),jobs:await read('market_price_refresh_jobs'),receipts:await read('pricing_atomic_review.receipts'),check_receipts:await read('pricing_atomic_review.check_receipts')};
 }
 async function seed(existing){
-  await db.exec('truncate pricing_atomic_review.receipts,market_sold_listing_evidence,market_price_refresh_jobs,market_price_cache,market_price_snapshots,market_price_keys');
+  await db.exec('truncate pricing_atomic_review.check_receipts,pricing_atomic_review.receipts,market_sold_listing_evidence,market_price_refresh_jobs,market_price_cache,market_price_snapshots,market_price_keys');
   await db.query("insert into market_price_keys values($1,'pokemon','au','aud')",[key]);
   await db.query("insert into market_price_refresh_jobs(id,price_key_id,status,attempt_count,worker_id,locked_at) values($1,$2,'running',1,'worker-a',$3)",[job,key,lease]);
   await db.query("insert into market_price_snapshots(id,price_key_id,provider,marketplace,recommended_price,sample_size,included_count,confidence,created_at) values($1,$2,'ebay_browser','EBAY_AU',21,2,2,'medium',$3)",[snap,key,revision]);
@@ -39,6 +41,14 @@ async function command(msg){
     case 'fail_finalize':
       await db.exec("create function public.test_fail_finalize() returns trigger language plpgsql as $$begin raise exception 'synthetic finalize failure'; end;$$; create trigger test_fail before update on market_price_refresh_jobs for each row execute function public.test_fail_finalize()");
       return true;
+    case 'check':{
+      if(!msg.params || Object.keys(msg.params).length!==checkArgs.length || checkArgs.some(k=>!Object.hasOwn(msg.params,k)))throw Error('invalid check parameter shape');
+      await db.exec('set role service_role');
+      try{
+        const r=await db.query('select pricing_atomic_review.finalize_au_check($1,$2,$3,$4,$5,$6,$7,$8,$9) as receipt',checkArgs.map(k=>msg.params[k]));
+        return r.rows[0].receipt;
+      }finally{await db.exec('reset role')}
+    }
     case 'commit':{
       if(!msg.params || Object.keys(msg.params).length!==args.length || args.some(k=>!Object.hasOwn(msg.params,k)))throw Error('invalid parameter shape');
       await db.exec('set role service_role');
