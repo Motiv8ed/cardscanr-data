@@ -1572,6 +1572,42 @@ def parse_candidate_dict(
     if url_metadata["url_quality"] != "direct_item" or not listing_url:
         return None
     raw_text = str(candidate.get("text") or "")
+    modern_au = (
+        str(request.market_country).upper() == "AU"
+        and (
+            candidate.get("source") == ".srp-results li.su-item-card"
+            or candidate.get("titleSource") == "su-item-card__title"
+        )
+    )
+    if modern_au:
+        # No whole-card fallback on the newer layout. The structured fields
+        # are available and a missing field is an evidence failure.
+        amount_text = _normalise_text(candidate.get("priceText") or "")
+        date_text = _normalise_text(candidate.get("soldDateText") or "")
+        if not re.fullmatch(r"(?:AU\s*\$|AUD\s*\$?)\s*(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2}", amount_text, flags=re.I):
+            return None
+        if not re.fullmatch(r"Sold\s+\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}", date_text, flags=re.I):
+            return None
+        # The legacy date parser substitutes DEFAULT_SOLD_DATE on failure.
+        observed_date = None
+        for fmt in ("%d %b %Y", "%d %B %Y"):
+            try:
+                observed_date = datetime.strptime(date_text[5:], fmt).replace(tzinfo=timezone.utc)
+                break
+            except ValueError:
+                continue
+        if observed_date is None or observed_date.year < 1995:
+            return None
+        if observed_date.date() > (datetime.now(timezone.utc) + timedelta(days=1)).date():
+            return None
+        if not candidate.get("title") or candidate.get("titleSource") != "su-item-card__title":
+            return None
+        if not re.fullmatch(r"https://www\.ebay\.com\.au/itm/\d{9,15}", href):
+            return None
+        # A displayed price beside an accepted offer is not the paid amount.
+        # Inspect the complete row, before the diagnostic snippet is truncated.
+        if re.search(r"\bbest\s+offer\s+accepted\b|\bprice\s+is\s+unavailable\b", _normalise_text(raw_text + " " + amount_text + " " + str(candidate.get("title") or "")), flags=re.I):
+            return None
     lines = [_normalise_text(line) for line in raw_text.splitlines()]
     lines = [line for line in lines if line]
     structured_title = clean_candidate_title(str(candidate.get("title") or ""))
@@ -1609,7 +1645,7 @@ def parse_candidate_dict(
         price_text,
         expected_currency=search_query.currency,
     )
-    if sold_price is None:
+    if sold_price is None or (modern_au and (sold_price <= 0 or detected_currency != "AUD")):
         return None
     shipping_text = _normalise_text(candidate.get("shippingText") or "") or extract_shipping_text_from_lines(
         lines,
@@ -1621,6 +1657,18 @@ def parse_candidate_dict(
     )
     sold_date_text = _normalise_text(candidate.get("soldDateText") or "") or extract_sold_date_text(raw_text)
     condition_text = _normalise_text(candidate.get("conditionText") or "")
+    if modern_au:
+        # "Pre-owned" and "Brand new" are marketplace categories, not a
+        # collector condition. Do not substitute the requested condition.
+        condition_map = {
+            "near mint": "near_mint", "lightly played": "lightly_played",
+            "moderately played": "moderately_played", "heavily played": "heavily_played",
+            "damaged": "damaged",
+        }
+        observed = condition_map.get(condition_text.lower())
+        requested = str(request.price_key.condition).strip().lower().replace(" ", "_").replace("-", "_")
+        if observed is None or observed != requested:
+            return None
     item_location_text = _normalise_text(candidate.get("itemLocationText") or "") or extract_location_text(raw_text)
     appears_international = detect_international_origin(
         " ".join([raw_text, item_location_text]),
@@ -1635,7 +1683,7 @@ def parse_candidate_dict(
         shipping_price=round(shipping_price, 2),
         total_price=round(sold_price + shipping_price, 2),
         currency=(detected_currency or search_query.currency).upper(),
-        sold_date=parse_sold_date_text(sold_date_text),
+        sold_date=observed_date if modern_au else parse_sold_date_text(sold_date_text),
         listing_url=listing_url,
         condition_text=condition_text,
         raw_metadata=sanitize_provider_diagnostics(
@@ -1656,6 +1704,7 @@ def parse_candidate_dict(
                 "shippingText": shipping_text,
                 "priceRangeListing": price_range_listing,
                 "priceSource": price_source,
+                **({"displayAmountOnly": True, "preciseConditionObserved": True} if modern_au else {}),
                 "fallbackPriceUsed": price_source == "fallback",
                 "structuredPriceUsed": price_source == "structured",
                 "marketScope": "marketplace",

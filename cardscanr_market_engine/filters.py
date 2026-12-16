@@ -786,6 +786,16 @@ def _reject_reason(price_key: MarketPriceKey, comp: SoldComp) -> str | None:
         return "currency_mismatch"
     if _has_sold_price_obscured(comp):
         return "sold_price_obscured"
+    # New AU structured rows only establish a displayed amount, not the paid
+    # price or canonical printing. No opt-in boolean from raw listing data
+    # may promote these into a valuation before independent proof is wired.
+    if price_key.market_country.upper() == "AU" and (
+        comp.raw_metadata.get("displayAmountOnly") is True
+        or comp.raw_metadata.get("candidateSource") == ".srp-results li.su-item-card"
+        or comp.raw_metadata.get("titleSource") == "su-item-card__title"
+    ):
+        return "au_display_amount_unverified"
+
     if _is_condition_only_title(comp.title) or _is_ui_chrome_title(comp.title):
         # Defense in depth: pure UI/control chrome must never form a sold comp.
         return "ui_chrome_title"

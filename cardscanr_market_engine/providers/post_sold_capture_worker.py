@@ -131,7 +131,13 @@ def _update_diagnostic_mirror(slim: dict[str, Any]) -> tuple[bool, str | None]:
     Does not copy multi-megabyte HTML into shared last_capture.html by default.
     """
     try:
-        _LAST_DIR.mkdir(parents=True, exist_ok=True)
+        # Never block a completed local capture on a second volume.
+        destination = _LAST_DIR
+        if os.getenv("CARDSCANR_FAST_LOCAL_CAPTURE") == "1" and os.getenv("LOCALAPPDATA"):
+            fast = Path(os.environ["LOCALAPPDATA"]) / "CardScanR" / "pricing"
+            if Path(slim["html_path"]).is_relative_to(fast / "post_sold_captures"):
+                destination = fast / "post_sold_capture_last"
+        destination.mkdir(parents=True, exist_ok=True)
         pointer = {
             "artifactPath": slim.get("html_path"),
             "bodyPath": slim.get("body_path"),
@@ -151,7 +157,7 @@ def _update_diagnostic_mirror(slim: dict[str, Any]) -> tuple[bool, str | None]:
             "lastCaptureRole": "developer_diagnostic_pointer_non_authoritative",
         }
         write_utf8_bytes_atomic(
-            _LAST_DIR / "last_capture_meta.json",
+            destination / "last_capture_meta.json",
             json.dumps(pointer, ensure_ascii=False, indent=2),
             durable=False,  # Non-authoritative diagnostic pointer only.
         )
@@ -160,7 +166,7 @@ def _update_diagnostic_mirror(slim: dict[str, Any]) -> tuple[bool, str | None]:
             html_path = slim.get("html_path")
             if html_path and Path(str(html_path)).is_file():
                 write_utf8_bytes_atomic(
-                    _LAST_DIR / "last_capture.html",
+                    destination / "last_capture.html",
                     Path(str(html_path)).read_text(encoding="utf-8"),
                     durable=False,
                 )
@@ -233,12 +239,14 @@ def _emit(payload: dict[str, Any], *, artifact_path: str | None = None) -> int:
             if isinstance(payload.get("candidates"), list):
                 _capture_phase("persist_candidates")
                 cand_path = Path(str(auth_stem) + "_candidates.json")
-                write_utf8_bytes_atomic(
+                cand_info = write_utf8_bytes_atomic(
                     cand_path,
                     json.dumps(payload.get("candidates"), ensure_ascii=False, indent=2),
                     reject_existing=True,
                 )
-                slim["candidates_path"] = str(cand_path)
+                slim["candidates_path"] = cand_info["path"]
+                slim["candidates_sha256"] = cand_info["sha256"]
+                slim["candidates_length_bytes"] = cand_info["byteLength"]
                 slim["candidate_count"] = len(payload.get("candidates") or [])
                 slim.pop("candidates", None)
             # Compact authoritative meta next to HTML (not the shared diagnostic dir).

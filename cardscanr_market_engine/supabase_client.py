@@ -1143,6 +1143,7 @@ class SupabaseMarketEngineClient:
         *,
         price_key_id: str,
         next_refresh_due_at: datetime,
+        expected_cache: dict[str, Any],
         market_country: str | None = None,
         currency: str | None = None,
         outcome_message: str = "CHECKED_NO_NEW_EXACT_EVIDENCE",
@@ -1152,18 +1153,37 @@ class SupabaseMarketEngineClient:
         Updates attempt/check bookkeeping (updated_at, next_refresh_due_at, refresh_status)
         but never rewrites current_market_price, last_updated_at, sample_size, or snapshot.
         """
+        # Compare against the revision read before the provider request.
+        # Refuse absent revisions rather than silently weakening the predicate.
+        revision = str(expected_cache.get("updated_at") or "").strip()
+        if not revision:
+            raise RuntimeError("retained_price_cache_revision_missing")
+        try:
+            stamp = datetime.fromisoformat(revision.replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                raise ValueError("timezone required")
+        except ValueError as exc:
+            raise RuntimeError("retained_price_cache_revision_invalid") from exc
         payload: dict[str, Any] = {
-            "price_key_id": price_key_id,
             "refresh_status": "completed",
             "last_error_message": (outcome_message or "CHECKED_NO_NEW_EXACT_EVIDENCE")[:1000],
             "next_refresh_due_at": _iso_or_none(next_refresh_due_at),
             "updated_at": _iso_or_none(datetime.now(timezone.utc)),
         }
-        if market_country:
-            payload["market_country"] = str(market_country).upper()
-        if currency:
-            payload["currency"] = str(currency).upper()
-        return self.upsert_cache(payload)
+        # Do not upsert or modify identity/currency on a bookkeeping-only check.
+        # The positive-price predicate is evaluated atomically by the database.
+        # A missing/deleted/nonpositive row must not be silently recreated.
+        params = {
+            "price_key_id": f"eq.{price_key_id}",
+            "current_market_price": "gt.0",
+            "updated_at": f"eq.{revision}",
+        }
+        rows = self._table_patch("market_price_cache", payload, params=params)
+        if len(rows) != 1:
+            raise RuntimeError("retained_price_cache_revision_conflict")
+        return rows[0]
+
+
 
     def record_provider_sync_run(
         self,
