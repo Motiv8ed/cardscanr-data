@@ -233,12 +233,14 @@ def _emit(payload: dict[str, Any], *, artifact_path: str | None = None) -> int:
             if isinstance(payload.get("candidates"), list):
                 _capture_phase("persist_candidates")
                 cand_path = Path(str(auth_stem) + "_candidates.json")
-                write_utf8_bytes_atomic(
+                cand_info = write_utf8_bytes_atomic(
                     cand_path,
                     json.dumps(payload.get("candidates"), ensure_ascii=False, indent=2),
                     reject_existing=True,
                 )
-                slim["candidates_path"] = str(cand_path)
+                slim["candidates_path"] = cand_info["path"]
+                slim["candidates_sha256"] = cand_info["sha256"]
+                slim["candidates_length_bytes"] = cand_info["byteLength"]
                 slim["candidate_count"] = len(payload.get("candidates") or [])
                 slim.pop("candidates", None)
             # Compact authoritative meta next to HTML (not the shared diagnostic dir).
