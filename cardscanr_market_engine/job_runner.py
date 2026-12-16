@@ -774,6 +774,35 @@ class MarketPriceJobRunner:
             )
         return rows
 
+    def _finalize_retained_price_check(
+        self, *, job: MarketPriceRefreshJob, price_key: MarketPriceKey | None,
+        prior_cache: dict[str, Any] | None, next_due: datetime,
+    ) -> dict[str, Any] | None:
+        """Return an explicit unfinalized result instead of writing failure over a newer cache."""
+        try:
+            if not hasattr(self.client, "mark_cache_checked_no_new_evidence") or not hasattr(self.client, "cancel_job"):
+                raise RuntimeError("retained_price_finalize_capability_missing")
+            self.client.mark_cache_checked_no_new_evidence(
+                price_key_id=job.price_key_id,
+                next_refresh_due_at=next_due,
+                expected_cache=dict(prior_cache or {}),
+                market_country=(price_key.market_country if price_key is not None else None),
+                currency=(price_key.currency if price_key is not None else None),
+            )
+            self.client.cancel_job(job_id=job.id, reason=CHECKED_NO_NEW_EXACT_EVIDENCE)
+        except Exception as exc:
+            self.logger(f"[market-engine] retained price finalize unconfirmed job={job.id}: {exc}")
+            # Leave the job for normal lease recovery. In particular, do not
+            # call fail_job or mark_cache_failure on a conflicted cache row.
+            return {
+                "jobId": job.id, "priceKeyId": job.price_key_id,
+                "status": "failed", "ownedDailyOutcome": FINALIZE_TIMEOUT_SAFE,
+                "outcomeClass": FINALIZE_TIMEOUT_SAFE, "error": str(exc),
+                "cacheRetentionFinalized": False,
+                "jobFinalizationConfirmed": False,
+            }
+        return None
+
     def _complete_live_job_from_provider_fetch(
         self,
         *,
@@ -827,26 +856,11 @@ class MarketPriceJobRunner:
         sparse_reason = str(getattr(pricing_stats, "no_reliable_price_reason", None) or "")
         if (new_price_f is None or new_price_f <= 0) and prior_good:
             next_due = now + timedelta(hours=24 if is_owned_daily else max(1, int(self.config.no_comps_hours)))
-            if hasattr(self.client, "mark_cache_checked_no_new_evidence"):
-                self.client.mark_cache_checked_no_new_evidence(
-                    price_key_id=price_key.id,
-                    next_refresh_due_at=next_due,
-                    market_country=price_key.market_country,
-                    currency=price_key.currency,
-                    outcome_message=CHECKED_NO_NEW_EXACT_EVIDENCE,
-                )
-            if hasattr(self.client, "cancel_job"):
-                self.client.cancel_job(
-                    job_id=job.id,
-                    reason=CHECKED_NO_NEW_EXACT_EVIDENCE,
-                )
-            else:
-                self.client.fail_job(
-                    job_id=job.id,
-                    error_message=CHECKED_NO_NEW_EXACT_EVIDENCE,
-                    retryable=True,
-                    retry_delay_minutes=max(1, int((next_due - now).total_seconds() // 60)),
-                )
+            finalize_error = self._finalize_retained_price_check(
+                job=job, price_key=price_key, prior_cache=prior_cache, next_due=next_due,
+            )
+            if finalize_error is not None:
+                return {**finalize_error, **_phase_fields_from_provider_result(provider_result)}
             self.logger(
                 f"[market-engine] {CHECKED_NO_NEW_EXACT_EVIDENCE} job={job.id} "
                 f"reason={sparse_reason or 'no_reliable_price'} retained={prior_price}"
@@ -1567,18 +1581,11 @@ class MarketPriceJobRunner:
                 owned_outcome = CHECKED_NO_NEW_EXACT_EVIDENCE
             if owned_outcome == CHECKED_NO_NEW_EXACT_EVIDENCE and prior_price is not None and prior_price > 0:
                 next_due = now + timedelta(hours=24)
-                try:
-                    if hasattr(self.client, "mark_cache_checked_no_new_evidence"):
-                        self.client.mark_cache_checked_no_new_evidence(
-                            price_key_id=job.price_key_id,
-                            next_refresh_due_at=next_due,
-                            market_country=(price_key.market_country if price_key is not None else None),
-                            currency=(price_key.currency if price_key is not None else None),
-                        )
-                    if hasattr(self.client, "cancel_job"):
-                        self.client.cancel_job(job_id=job.id, reason=CHECKED_NO_NEW_EXACT_EVIDENCE)
-                except Exception as checked_exc:
-                    self.logger(f"[market-engine] checked_no_new_evidence finalize failed job={job.id}: {checked_exc}")
+                finalize_error = self._finalize_retained_price_check(
+                    job=job, price_key=price_key, prior_cache=prior_cache, next_due=next_due,
+                )
+                if finalize_error is not None:
+                    return {**finalize_error, **_phase_fields_from_diagnostics(provider_diagnostics)}
                 checked_exc_result = {
                     "jobId": job.id,
                     "priceKeyId": job.price_key_id,
